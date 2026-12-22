@@ -1,0 +1,112 @@
+package com.example.lorameshapp.data.repository
+
+import android.content.Context
+import com.example.lorameshapp.data.UserData
+import com.example.lorameshapp.data.UserPrefs
+import com.example.lorameshapp.data.db.AppDatabase
+import com.example.lorameshapp.data.db.CardEntity
+import com.example.lorameshapp.data.db.ContactEntity
+import com.example.lorameshapp.data.db.MessageEntity
+import com.example.lorameshapp.data.db.MessageStatus
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+
+class MeshRepository private constructor(context: Context) {
+
+    private val db = AppDatabase.getDatabase(context)
+    private val contactDao = db.contactDao()
+    private val cardDao = db.cardDao()
+    private val messageDao = db.messageDao()
+    val userPrefs = UserPrefs(context)
+
+    val activeChatPeer = MutableStateFlow<String?>(null)
+    val appInForeground = MutableStateFlow(false)
+
+    val userDataFlow: Flow<UserData> = userPrefs.userDataFlow
+    val contactsFlow: Flow<List<ContactEntity>> = contactDao.getAllContactsFlow()
+    val cardsFlow: Flow<List<CardEntity>> = cardDao.getAllCardsFlow()
+    val messagesFlow: Flow<List<MessageEntity>> = messageDao.getAllMessagesFlow()
+
+    fun getMessagesForUserFlow(peerUserId: String): Flow<List<MessageEntity>> =
+        messageDao.getMessagesForUserFlow(peerUserId)
+
+    fun getContactFlow(userId: String): Flow<ContactEntity?> =
+        contactDao.getContactByIdFlow(userId)
+
+    suspend fun getContact(userId: String): ContactEntity? =
+        contactDao.getContactById(userId)
+
+    fun getUnreadCountFlow(peerUserId: String): Flow<Int> =
+        messageDao.getUnreadCountFlow(peerUserId)
+
+    suspend fun saveContact(contact: ContactEntity) {
+        contactDao.upsertContact(contact)
+    }
+
+    suspend fun saveCard(card: CardEntity) {
+        cardDao.upsertCard(card)
+    }
+
+    suspend fun getCardById(cardId: String): CardEntity? {
+        return cardDao.getCardById(cardId)
+    }
+
+    suspend fun insertMessage(message: MessageEntity): Long {
+        return messageDao.insertMessage(message)
+    }
+
+    suspend fun updateMessageSent(localId: Long, msgId: Int) {
+        messageDao.updateMessageSent(localId, msgId, MessageStatus.SENT)
+    }
+
+    suspend fun updateMessageStatus(localId: Long, status: MessageStatus) {
+        messageDao.updateMessageStatusByLocalId(localId, status)
+    }
+
+    suspend fun getLatestMessageByMsgIdAndUser(msgId: Int, peerUserId: String): MessageEntity? {
+        return messageDao.getLatestMessageByMsgIdAndUser(msgId, peerUserId)
+    }
+
+    suspend fun getLatestSentMessageByMsgId(msgId: Int): MessageEntity? {
+        return messageDao.getLatestSentMessageByMsgId(msgId)
+    }
+
+    suspend fun updateMessageStatusAndHops(localId: Long, status: MessageStatus, hops: Int) {
+        messageDao.updateMessageStatusAndHops(localId, status, hops)
+    }
+
+    suspend fun updateMessageStatusOnly(localId: Long, status: MessageStatus) {
+        messageDao.updateMessageStatusOnly(localId, status)
+    }
+
+    suspend fun markSendingAsFailed() {
+        messageDao.markSendingAsFailed()
+    }
+
+    suspend fun markChatAsRead(peerUserId: String) {
+        messageDao.markChatAsRead(peerUserId)
+    }
+
+    suspend fun countRecentIncoming(peer: String, msgId: Int, since: Long): Int {
+        return messageDao.countRecentIncoming(peer, msgId, since)
+    }
+
+    suspend fun saveNicknameAndSetup(rawNickname: String): UserData {
+        return userPrefs.saveNicknameAndSetup(rawNickname)
+    }
+
+    suspend fun updateNickname(newRawNickname: String) {
+        userPrefs.updateNickname(newRawNickname)
+    }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: MeshRepository? = null
+
+        fun get(context: Context): MeshRepository {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: MeshRepository(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+    }
+}
