@@ -1,2 +1,5 @@
 CONFIG_BLINK_LED_GPIO=y
 CONFIG_BLINK_GPIO=8
+
+# MAX_PHONES (main.c) ile ayni olmali: ayni anda 4 telefon
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=4

@@ -10,11 +10,7 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.Build
-import android.os.PowerManager
-import android.provider.Settings
 import com.example.lorameshapp.data.UserPrefs
 import com.example.lorameshapp.data.db.CardEntity
 import com.example.lorameshapp.data.db.ContactEntity
@@ -26,6 +22,8 @@ import com.example.lorameshapp.model.shortName
 import com.example.lorameshapp.util.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.ArrayDeque
 import java.util.UUID
@@ -49,7 +48,10 @@ sealed class SendEvent {
     data class ConnectionError(val message: String) : SendEvent()
 }
 
-class BleConnectionManager(
+// Uygulamada TEK bir bağlantı yöneticisi var: hem arayüz (ViewModel) hem arka plan
+// servisi (MeshBleService) aynı nesneyi kullanır. Böylece servis bağlıyken arayüz de
+// aynı bağlantı durumunu görür.
+class BleConnectionManager private constructor(
     private val context: Context,
     private val repository: MeshRepository
 ) {
@@ -60,7 +62,25 @@ class BleConnectionManager(
         val TX_CHAR_UUID: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E") // Notify (Kart -> Telefon)
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        fun normalizeText(input: String): String {
+        const val MAX_TEXT_LEN = 47          // kartın kabul ettiği en uzun metin (ASCII)
+        private const val MAX_LOG_LINES = 500
+        private const val HANDSHAKE_TIMEOUT_MS = 15_000L   // bağlandıktan sonra ID gelmezse vazgeç
+
+        @Volatile
+        private var INSTANCE: BleConnectionManager? = null
+
+        fun get(context: Context): BleConnectionManager {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: BleConnectionManager(
+                    context.applicationContext,
+                    MeshRepository.get(context)
+                ).also { INSTANCE = it }
+            }
+        }
+
+        // Türkçe harfleri sadeleştirir, ASCII dışını atar. maxLen = Int.MAX_VALUE ile
+        // kesmeden çağırılırsa arayüz gerçek uzunluğu görebilir.
+        fun normalizeText(input: String, maxLen: Int = MAX_TEXT_LEN): String {
             val replaced = input
                 .replace('ç', 'c').replace('Ç', 'C')
                 .replace('ğ', 'g').replace('Ğ', 'G')
@@ -70,7 +90,7 @@ class BleConnectionManager(
                 .replace('ü', 'u').replace('Ü', 'U')
                 .replace('\r', ' ').replace('\n', ' ')
             val filtered = replaced.filter { it.code in 32..126 }
-            return filtered.take(47).trim()
+            return filtered.trim().take(maxLen).trim()
         }
     }
 
@@ -80,7 +100,7 @@ class BleConnectionManager(
     private var bluetoothGatt: BluetoothGatt? = null
     private var rxCharacteristic: BluetoothGattCharacteristic? = null
 
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lineChannel = Channel<String>(Channel.UNLIMITED)
 
     init {
@@ -104,14 +124,21 @@ class BleConnectionManager(
     private val _sendEvents = MutableSharedFlow<SendEvent>()
     val sendEvents: SharedFlow<SendEvent> = _sendEvents.asSharedFlow()
 
-    // Giden mesajların FIFO kuyruğu (SENT/ERR eşleşmesi için)
-    private val sendingFifoQueue = ConcurrentLinkedQueue<Long>()
+    // Kart her komuta (HELLO ya da SEND) sırayla TAM BİR cevap verir:
+    //   HELLO -> ID ya da ERR,   SEND -> SENT ya da ERR
+    // Bu yüzden yazılan her komutu sıraya koyuyoruz; ID/SENT/ERR gelince en baştakiyle
+    // eşleşir. Eskiden sadece SEND'ler sıradaydı ve HELLO'ya gelen bir ERR, bekleyen
+    // bir mesajı yanlışlıkla FAILED yapıyordu.
+    private sealed class Pending {
+        object Hello : Pending()
+        data class Send(val localId: Long) : Pending()
+    }
+    private val pendingResponses = ConcurrentLinkedQueue<Pending>()
 
     // GATT yazma işlemleri için sıralı yazma kuyruğu
     private data class WriteTask(
         val payload: ByteArray,
-        val isSend: Boolean,
-        val localId: Long?,
+        val pending: Pending,
         var retries: Int = 0
     )
     private val gattWriteQueue = ArrayDeque<WriteTask>()
@@ -119,7 +146,8 @@ class BleConnectionManager(
     @Volatile private var isWritingGatt = false
 
     private val receiveBuffer = StringBuilder()
-    private var connectedCardId: String? = null
+    @Volatile private var connectedCardId: String? = null
+    private var handshakeJob: Job? = null
 
     var isUserDisconnected = false
         private set
@@ -134,12 +162,16 @@ class BleConnectionManager(
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (gatt != bluetoothGatt) {
+                // Önceki bir bağlantının geç gelen olayı: yenisini bozmasın
+                gatt.close()
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 addLog("BLE Bağlantı hatası status: $status")
-                _connectionState.value = ConnectionState.Disconnected
                 connectedCardId = null
-                gatt.close()
                 closeGatt()
+                _connectionState.value = ConnectionState.Disconnected
                 scope.launch {
                     repository.markSendingAsFailed()
                 }
@@ -151,13 +183,13 @@ class BleConnectionManager(
                 addLog("BLE Bağlandı. MTU (247) isteniyor...")
                 gatt.requestMtu(247)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                _connectionState.value = ConnectionState.Disconnected
                 connectedCardId = null
                 addLog("BLE Bağlantısı koptu.")
+                closeGatt()
+                _connectionState.value = ConnectionState.Disconnected
                 scope.launch {
                     repository.markSendingAsFailed()
                 }
-                closeGatt()
             }
         }
 
@@ -171,38 +203,46 @@ class BleConnectionManager(
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 addLog("Servis taraması başarısız: $status")
+                failHandshake(permanent = false)
                 return
             }
 
             val service = gatt.getService(SERVICE_UUID)
             if (service == null) {
+                // Bu cihaz bizim kartımız değil: tekrar tekrar denemenin anlamı yok
                 addLog("NUS Servisi bulunamadı!")
+                failHandshake(permanent = true)
                 return
             }
 
             rxCharacteristic = service.getCharacteristic(RX_CHAR_UUID)
             val txChar = service.getCharacteristic(TX_CHAR_UUID)
 
-            if (txChar != null) {
-                gatt.setCharacteristicNotification(txChar, true)
-                val descriptor = txChar.getDescriptor(CCCD_UUID)
-                if (descriptor != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        @Suppress("DEPRECATION")
-                        gatt.writeDescriptor(descriptor)
-                    }
-                }
+            val descriptor = txChar?.getDescriptor(CCCD_UUID)
+            if (rxCharacteristic == null || txChar == null || descriptor == null) {
+                addLog("NUS karakteristikleri eksik!")
+                failHandshake(permanent = true)
+                return
+            }
+            gatt.setCharacteristicNotification(txChar, true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            } else {
+                @Suppress("DEPRECATION")
+                descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(descriptor)
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            if (descriptor.uuid == CCCD_UUID && status == BluetoothGatt.GATT_SUCCESS) {
+            if (descriptor.uuid != CCCD_UUID) return
+            if (status == BluetoothGatt.GATT_SUCCESS) {
                 addLog("TX Bildirimi açıldı. HELLO gönderiliyor...")
                 sendHello()
+            } else {
+                addLog("Bildirim açılamadı: $status")
+                failHandshake(permanent = false)
             }
         }
 
@@ -212,13 +252,7 @@ class BleConnectionManager(
 
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 addLog("GATT write error status: $status")
-                if (task != null && task.isSend && task.localId != null) {
-                    sendingFifoQueue.remove(task.localId)
-                    scope.launch {
-                        repository.updateMessageStatus(task.localId, MessageStatus.FAILED)
-                        _sendEvents.emit(SendEvent.Error("GATT write failed status $status"))
-                    }
-                }
+                if (task != null) writeFailed(task, "GATT write failed status $status")
             }
             isWritingGatt = false
             processNextGattWrite()
@@ -256,24 +290,32 @@ class BleConnectionManager(
         _connectionState.value = ConnectionState.Connecting
         addLog("Cihaza bağlanılıyor ($address)...")
 
-        // Request battery optimization exemption on first card connection
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && powerManager != null) {
-            if (!powerManager.isIgnoringBatteryOptimizations(context.packageName)) {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:${context.packageName}")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                try {
-                    context.startActivity(intent)
-                } catch (_: Exception) {}
+        bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+
+        // Bağlantı/servis/HELLO adımlarından biri sessizce takılırsa "Bağlanıyor"da kalmayalım
+        handshakeJob?.cancel()
+        handshakeJob = scope.launch {
+            delay(HANDSHAKE_TIMEOUT_MS)
+            if (_connectionState.value !is ConnectionState.Connected) {
+                addLog("Bağlantı zaman aşımı: kart cevap vermedi")
+                failHandshake(permanent = false)
             }
         }
+    }
 
-        bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    // Kurulum yarıda kaldı. permanent = true ise (yanlış cihaz, kart reddetti)
+    // servis otomatik yeniden denemez.
+    private fun failHandshake(permanent: Boolean) {
+        if (permanent) isConnectionError = true
+        handshakeJob?.cancel()
+        connectedCardId = null
+        disconnectGattOnly()
+        _connectionState.value = ConnectionState.Disconnected
     }
 
     fun disconnect() {
+        handshakeJob?.cancel()
+        connectedCardId = null
         isUserDisconnected = true
         isConnectionError = false
         scope.launch {
@@ -297,7 +339,7 @@ class BleConnectionManager(
         bluetoothGatt?.close()
         bluetoothGatt = null
         rxCharacteristic = null
-        sendingFifoQueue.clear()
+        pendingResponses.clear()
         synchronized(gattWriteQueue) {
             gattWriteQueue.clear()
         }
@@ -310,7 +352,7 @@ class BleConnectionManager(
             val userData = repository.userDataFlow.firstOrNull()
             val userId = userData?.userId ?: "00000000"
             val nickname = UserPrefs.sanitizeNickname(userData?.nickname ?: "Anonim")
-            writeLine("HELLO $userId $nickname", isSend = false, localId = null)
+            writeLine("HELLO $userId $nickname", Pending.Hello)
         }
     }
 
@@ -318,50 +360,73 @@ class BleConnectionManager(
         val cleanText = normalizeText(rawText)
         if (cleanText.isEmpty()) return
 
-        val cardIdClean = peerCardId.uppercase()
-        val userClean = peerUserId.uppercase()
-
-        if (_connectionState.value !is ConnectionState.Connected) {
-            scope.launch {
-                val msgEntity = MessageEntity(
-                    peerUserId = userClean,
-                    peerCardId = cardIdClean,
+        scope.launch {
+            val connected = _connectionState.value is ConnectionState.Connected
+            val localId = repository.insertMessage(
+                MessageEntity(
+                    peerUserId = peerUserId.uppercase(),
+                    peerCardId = peerCardId.uppercase(),
                     fromMe = true,
                     text = cleanText,
-                    status = MessageStatus.FAILED,
+                    status = if (connected) MessageStatus.SENDING else MessageStatus.FAILED,
                     isRead = true
                 )
-                repository.insertMessage(msgEntity)
-                _sendEvents.emit(SendEvent.Error("Bağlı değil"))
-            }
-            return
-        }
-
-        scope.launch {
-            val msgEntity = MessageEntity(
-                peerUserId = userClean,
-                peerCardId = cardIdClean,
-                fromMe = true,
-                text = cleanText,
-                status = MessageStatus.SENDING,
-                isRead = true
             )
-            val localId = repository.insertMessage(msgEntity)
-            val payload = "SEND $cardIdClean $userClean $cleanText\n".toByteArray(Charsets.UTF_8)
-            synchronized(gattWriteQueue) {
-                sendingFifoQueue.add(localId)
-                gattWriteQueue.add(WriteTask(payload, true, localId))
+            if (!connected) {
+                _sendEvents.emit(SendEvent.Error("Bağlı değil"))
+                return@launch
             }
-            processNextGattWrite()
+            writeSend(localId, peerCardId, peerUserId, cleanText)
         }
     }
 
-    private fun writeLine(line: String, isSend: Boolean, localId: Long?) {
+    // Başarısız mesajı yeniden dener: yeni mesaj eklemez, aynı satırı SENDING yapar.
+    fun resendMessage(msg: MessageEntity) {
+        if (!msg.fromMe) return
+        if (_connectionState.value !is ConnectionState.Connected) {
+            scope.launch { _sendEvents.emit(SendEvent.Error("Bağlı değil")) }
+            return
+        }
+        scope.launch {
+            repository.updateMessageStatus(msg.localId, MessageStatus.SENDING)
+            writeSend(msg.localId, msg.peerCardId, msg.peerUserId, msg.text)
+        }
+    }
+
+    private fun writeSend(localId: Long, peerCardId: String, peerUserId: String, text: String) {
+        writeLine("SEND ${peerCardId.uppercase()} ${peerUserId.uppercase()} $text", Pending.Send(localId))
+    }
+
+    private fun writeLine(line: String, pending: Pending) {
         val payload = "$line\n".toByteArray(Charsets.UTF_8)
         synchronized(gattWriteQueue) {
-            gattWriteQueue.add(WriteTask(payload, isSend, localId))
+            // Cevap sırası yazma sırasıyla aynı olsun diye ikisi birlikte eklenir
+            pendingResponses.add(pending)
+            gattWriteQueue.add(WriteTask(payload, pending))
         }
         processNextGattWrite()
+    }
+
+    // Komut karta hiç ulaşmadı: cevabını bekleme
+    private fun writeFailed(task: WriteTask, reason: String) {
+        pendingResponses.remove(task.pending)
+        val p = task.pending
+        if (p is Pending.Send) {
+            scope.launch {
+                repository.updateMessageStatus(p.localId, MessageStatus.FAILED)
+                _sendEvents.emit(SendEvent.Error(reason))
+            }
+        }
+    }
+
+    // Gelen ID/SENT/ERR için bekleyen komutu sıradan çıkarır
+    private inline fun <reified T : Pending> popPending(): T? {
+        val head = pendingResponses.peek()
+        if (head is T && pendingResponses.remove(head)) return head
+        // Sıra bozulduysa (beklenmedik satır) ilk uygun olanı al
+        val match = pendingResponses.firstOrNull { it is T } as T? ?: return null
+        pendingResponses.remove(match)
+        return match
     }
 
     @Synchronized
@@ -407,13 +472,7 @@ class BleConnectionManager(
                     processNextGattWrite()
                 }
             } else {
-                if (task.isSend && task.localId != null) {
-                    sendingFifoQueue.remove(task.localId)
-                    scope.launch {
-                        repository.updateMessageStatus(task.localId, MessageStatus.FAILED)
-                        _sendEvents.emit(SendEvent.Error("GATT write failed"))
-                    }
-                }
+                writeFailed(task, "GATT write failed")
                 processNextGattWrite()
             }
         }
@@ -443,9 +502,11 @@ class BleConnectionManager(
         when (parts[0]) {
             // ID <KART_12HEX> <KISI_8HEX>
             "ID" -> {
+                popPending<Pending.Hello>()
                 if (parts.size >= 2) {
                     val cardId = parts[1].uppercase()
                     connectedCardId = cardId
+                    handshakeJob?.cancel()
                     _connectionState.value = ConnectionState.Connected(cardId)
                     addLog("Kart bağlantısı doğrulandı: ESP-${cardId.takeLast(4)} ($cardId)")
 
@@ -467,9 +528,9 @@ class BleConnectionManager(
                     val targetUserId = parts[3].uppercase()
                     val msgId = msgIdHex.toIntOrNull(16) ?: 0
 
-                    val pendingLocalId = sendingFifoQueue.poll()
-                    if (pendingLocalId != null) {
-                        repository.updateMessageSent(pendingLocalId, msgId)
+                    val pending = popPending<Pending.Send>()
+                    if (pending != null) {
+                        repository.updateMessageSent(pending.localId, msgId)
                         _sendEvents.emit(SendEvent.Sent(msgIdHex, cardId, targetUserId))
                     }
                 }
@@ -611,27 +672,30 @@ class BleConnectionManager(
                 val errText = parts.drop(1).joinToString(" ")
                 addLog("ERR alındı: $errText")
 
-                if (connectedCardId == null) {
-                    isConnectionError = true
-                    addLog("HELLO hatası: $errText")
-                    _sendEvents.emit(SendEvent.ConnectionError(errText))
-                    disconnectGattOnly()
-                    _connectionState.value = ConnectionState.Disconnected
-                    return
-                }
-
-                val pendingLocalId = sendingFifoQueue.poll()
-                if (pendingLocalId != null) {
-                    repository.updateMessageStatus(pendingLocalId, MessageStatus.FAILED)
-                    _sendEvents.emit(SendEvent.Error(errText))
+                when (val pending = pendingResponses.poll()) {
+                    is Pending.Hello -> {
+                        if (connectedCardId == null) {
+                            // İlk HELLO reddedildi: bağlantı kurulamaz
+                            addLog("HELLO hatası: $errText")
+                            _sendEvents.emit(SendEvent.ConnectionError(errText))
+                            failHandshake(permanent = true)
+                        } else {
+                            // Bağlıyken (ör. ad değişince) gönderilen HELLO reddedildi:
+                            // eski kimlikle bağlı kalırız, mesajlara dokunma
+                            addLog("HELLO (ad güncelleme) reddedildi: $errText")
+                        }
+                    }
+                    is Pending.Send -> {
+                        repository.updateMessageStatus(pending.localId, MessageStatus.FAILED)
+                        _sendEvents.emit(SendEvent.Error(errText))
+                    }
+                    null -> addLog("Beklenmeyen ERR (bekleyen komut yok)")
                 }
             }
         }
     }
 
     private fun addLog(text: String) {
-        val current = _logLines.value.toMutableList()
-        current.add(text)
-        _logLines.value = current
+        _logLines.update { lines -> (lines + text).takeLast(MAX_LOG_LINES) }
     }
 }

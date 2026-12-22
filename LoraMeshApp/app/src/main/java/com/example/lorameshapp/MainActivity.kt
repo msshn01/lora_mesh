@@ -1,6 +1,7 @@
 package com.example.lorameshapp
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -20,12 +21,27 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.example.lorameshapp.data.repository.MeshRepository
 import com.example.lorameshapp.screens.MainScreen
 import com.example.lorameshapp.ui.theme.LoraMeshAppTheme
+import com.example.lorameshapp.util.NotificationHelper
 
 class MainActivity : ComponentActivity() {
+
+    // Bildirime dokunulunca açılacak sohbet (kişi kimliği); açıldıktan sonra null olur
+    private val openChatPeer = mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readOpenChatExtra(intent)
+    }
+
+    private fun readOpenChatExtra(intent: Intent?) {
+        intent?.getStringExtra(NotificationHelper.EXTRA_PEER_USER_ID)?.let { openChatPeer.value = it }
+        intent?.removeExtra(NotificationHelper.EXTRA_PEER_USER_ID)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) readOpenChatExtra(intent)
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
@@ -91,7 +107,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } else {
-                    MainScreen()
+                    MainScreen(
+                        openChatPeer = openChatPeer.value,
+                        onOpenChatConsumed = { openChatPeer.value = null }
+                    )
                 }
             }
         }

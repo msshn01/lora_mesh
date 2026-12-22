@@ -83,6 +83,11 @@ static const char *TAG = "mesh";
 // menuconfig'te "NimBLE Options -> Maximum number of concurrent connections" en az bu kadar olmalı.
 #define MAX_PHONES  4
 
+// Ayar unutulursa 4. telefon sessizce bağlanamıyordu: artık derleme hata verir.
+#if CONFIG_BT_NIMBLE_MAX_CONNECTIONS < MAX_PHONES
+#error "menuconfig: NimBLE 'Maximum number of concurrent connections' en az MAX_PHONES olmali"
+#endif
+
 // Masa testi kuralı: bu karta gelen paket KAYNAK KARTTAN DOĞRUDAN geldiyse yok say.
 // Böylece kartlar yan yanayken bile mesaj ancak aracı kart üzerinden ulaşır.
 // Sahada (kartlar uzaktayken) 0 yap.
@@ -416,7 +421,12 @@ static void lora_init(void)
     ESP_LOGI(TAG, "Radio ready: 433.5 MHz, SF9, BW125");
 }
 
-static void lora_send(const uint8_t *data, int length)
+// 91 baytlık paket SF9/BW125'te havada ~0,5 sn kalır. Bu sürenin çok üstünde
+// TX_DONE gelmezse radyo takılmış demektir: sonsuza kadar beklemek yerine vazgeç.
+#define LORA_TX_TIMEOUT_MS  2000
+
+// Paketi gönderir. Gönderim bittiyse true, zaman aşımında false.
+static bool lora_send(const uint8_t *data, int length)
 {
     lora_write_reg(REG_OP_MODE, MODE_STANDBY);      // dinlemeyi bırak
     lora_write_reg(REG_FIFO_ADDR_PTR, 0x00);        // FIFO başına git
@@ -425,10 +435,18 @@ static void lora_send(const uint8_t *data, int length)
     lora_write_reg(REG_IRQ_FLAGS, 0xFF);            // eski bayrakları temizle
     lora_write_reg(REG_OP_MODE, MODE_TX);           // gönderime başla
 
+    int64_t deadline_us = esp_timer_get_time() + LORA_TX_TIMEOUT_MS * 1000LL;
     while ((lora_read_reg(REG_IRQ_FLAGS) & IRQ_TX_DONE) == 0) {   // gönderim bitene kadar bekle
+        if (esp_timer_get_time() > deadline_us) {
+            ESP_LOGE(TAG, "TX zaman asimi: TX_DONE gelmedi, gonderim iptal");
+            lora_write_reg(REG_OP_MODE, MODE_STANDBY);   // gönderimi durdur
+            lora_write_reg(REG_IRQ_FLAGS, 0xFF);
+            return false;
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     lora_write_reg(REG_IRQ_FLAGS, 0xFF);            // bayrakları temizle
+    return true;
 }
 
 static void lora_start_receive(void)
@@ -592,9 +610,14 @@ static void mesh_send_now(mesh_packet_t *p)
     seen_before(p);                                 // sonucu önemli değil, amaç kuyruğa eklemek
 
     int64_t start_us = esp_timer_get_time();
-    lora_send((uint8_t *)p, sizeof(*p));
+    bool ok = lora_send((uint8_t *)p, sizeof(*p));
     int64_t airtime_ms = (esp_timer_get_time() - start_us) / 1000;
-    lora_start_receive();
+    lora_start_receive();                           // her durumda dinlemeye dön
+    if (!ok) {
+        // Gönderen kartta bekleyen mesajsa ACK gelmeyecek: süre dolunca telefona TIMEOUT gider.
+        ESP_LOGE(TAG, "TX %s #%04X gonderilemedi", type_name(p->type), p->msg_id);
+        return;
+    }
 
     ESP_LOGI(TAG, "TX %s #%04X %08" PRIX32 "->%08" PRIX32 " hop=%d (%d bayt, %lld ms)",
              type_name(p->type), p->msg_id, p->src_user, p->dest_user,

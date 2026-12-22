@@ -28,7 +28,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val MAX_TEXT_BYTES = 47
+private const val MAX_TEXT_BYTES = BleConnectionManager.MAX_TEXT_LEN
 
 @Composable
 fun ChatDetailScreen(
@@ -99,11 +99,8 @@ fun ChatDetailScreen(
             itemsIndexed(messages, key = { i, m -> "${m.localId}-$i" }) { _, msg ->
                 MessageBubble(
                     msg = msg,
-                    onRetry = {
-                        if (isConnected) {
-                            networksVm.sendMessage(peerCardId, peerUserId, msg.text)
-                        }
-                    }
+                    // Aynı mesajı yeniden dener (eskiden sohbete yeni bir kopya ekliyordu)
+                    onRetry = { networksVm.resendMessage(msg) }
                 )
             }
         }
@@ -174,11 +171,13 @@ fun MessageBubble(msg: MessageEntity, onRetry: () -> Unit = {}) {
 @Composable
 fun MessageInput(isConnected: Boolean, onSend: (String) -> Unit) {
     var text by remember { mutableStateOf("") }
-    val normalized = remember(text) { BleConnectionManager.normalizeText(text) }
-    val bytes = text.toByteArray(Charsets.UTF_8).size
-    val hasTurkishChars = text != normalized
+    // Karta giden metin sadeleştirilmiş hali: sınırı onun üzerinden say.
+    // (Eskiden ham UTF-8 sayılıyordu; "ş" 2 bayt sayıldığı için Türkçe mesajlar erken engelleniyordu.)
+    val normalized = remember(text) { BleConnectionManager.normalizeText(text, Int.MAX_VALUE) }
+    val bytes = normalized.length
+    val hasTurkishChars = text.trim() != normalized
 
-    val canSend = isConnected && text.isNotBlank() && bytes <= MAX_TEXT_BYTES
+    val canSend = isConnected && normalized.isNotEmpty() && bytes <= MAX_TEXT_BYTES
 
     Column(Modifier.fillMaxWidth().padding(8.dp)) {
         Row(
@@ -193,11 +192,8 @@ fun MessageInput(isConnected: Boolean, onSend: (String) -> Unit) {
                     Text(if (isConnected) "Mesajınız…" else "Bir karta bağlanın")
                 },
                 supportingText = {
-                    if (hasTurkishChars && text.isNotEmpty()) {
-                        Text("Türkçe harfler sadeleştirilir", color = MaterialTheme.colorScheme.primary)
-                    } else {
-                        Text("$bytes/$MAX_TEXT_BYTES bayt")
-                    }
+                    val hint = if (hasTurkishChars && text.isNotEmpty()) " · Türkçe harfler sadeleştirilir" else ""
+                    Text("$bytes/$MAX_TEXT_BYTES karakter$hint")
                 },
                 isError = bytes > MAX_TEXT_BYTES,
                 shape = RoundedCornerShape(24.dp),

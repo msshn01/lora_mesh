@@ -15,6 +15,7 @@ import com.example.lorameshapp.R
 object NotificationHelper {
     private const val CHANNEL_ID = "mesh_messages_channel"
     private const val CHANNEL_NAME = "Mesajlar"
+    const val EXTRA_PEER_USER_ID = "peerUserId"
 
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -40,8 +41,9 @@ object NotificationHelper {
         createNotificationChannel(context)
 
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("peerUserId", peerUserId)
+            // SINGLE_TOP: uygulama açıksa yeniden yaratılmaz, onNewIntent ile sohbet açılır
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_PEER_USER_ID, peerUserId)
         }
 
         val pendingIntent = PendingIntent.getActivity(

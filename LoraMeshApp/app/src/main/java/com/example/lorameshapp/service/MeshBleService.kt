@@ -7,10 +7,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.example.lorameshapp.MainActivity
 import com.example.lorameshapp.R
 import com.example.lorameshapp.ble.BleConnectionManager
@@ -22,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MeshBleService : Service() {
@@ -47,10 +50,8 @@ class MeshBleService : Service() {
         }
 
         fun stopService(context: Context) {
-            val intent = Intent(context, MeshBleService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            // stopService çalışmayan servisi başlatmaz (startService arka planda yasak olabilir)
+            context.stopService(Intent(context, MeshBleService::class.java))
         }
     }
 
@@ -70,7 +71,7 @@ class MeshBleService : Service() {
     override fun onCreate() {
         super.onCreate()
         repository = MeshRepository.get(applicationContext)
-        connectionManager = BleConnectionManager(applicationContext, repository)
+        connectionManager = BleConnectionManager.get(applicationContext)
         createNotificationChannel()
 
         // ConnectionState dinleyip bildirimi ve otomatik yeniden bağlanmayı yönet
@@ -91,6 +92,7 @@ class MeshBleService : Service() {
                     is ConnectionState.Connected -> {
                         reconnectJob?.cancel()
                         reconnectJob = null
+                        reconnectAttempt = 0
                         val card = repository.getCardById(state.meshId)
                         val cardName = card?.shortName ?: "ESP-${state.meshId.takeLast(4)}"
                         "$cardName kartına bağlı"
@@ -103,20 +105,29 @@ class MeshBleService : Service() {
         }
     }
 
+    // Kaçıncı yeniden bağlanma denemesi (bağlanınca sıfırlanır). Eskiden her başarısız
+    // denemede sayaç da sıfırlandığı için bekleme hep 5 sn kalıyordu.
+    private var reconnectAttempt = 0
+
+    private fun canAutoReconnect(): Boolean =
+        !connectionManager.isUserDisconnected &&
+            !connectionManager.isConnectionError &&
+            connectionManager.connectionState.value is ConnectionState.Disconnected
+
     private fun scheduleAutoReconnect() {
         if (reconnectJob?.isActive == true) return
         val address = connectionManager.lastConnectedAddress ?: return
 
         reconnectJob = serviceScope.launch {
             val delays = listOf(5000L, 10000L, 20000L)
-            var index = 0
-            while (!connectionManager.isUserDisconnected && !connectionManager.isConnectionError && connectionManager.connectionState.value is ConnectionState.Disconnected) {
-                val waitTime = if (index < delays.size) delays[index] else 30000L
-                delay(waitTime)
-                if (!connectionManager.isUserDisconnected && !connectionManager.isConnectionError && connectionManager.connectionState.value is ConnectionState.Disconnected) {
-                    connectionManager.connect(address)
-                }
-                if (index < delays.size) index++
+            while (canAutoReconnect()) {
+                delay(delays.getOrElse(reconnectAttempt) { 30000L })
+                reconnectAttempt++
+                if (!canAutoReconnect()) break
+                connectionManager.connect(address)          // durum hemen Connecting olur
+                // Denemenin sonucunu bekle; bağlandıysa döngü biter, olmadıysa tekrar dene
+                val result = connectionManager.connectionState.first { it !is ConnectionState.Connecting }
+                if (result is ConnectionState.Connected) break
             }
         }
     }
@@ -124,10 +135,28 @@ class MeshBleService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                // startForegroundService ile başlatıldık: adres olsun olmasın hemen ön plana geç
+                goForeground("Karta bağlanılıyor…")
                 val address = intent.getStringExtra(EXTRA_ADDRESS)
-                if (!address.isNullOrEmpty()) {
-                    startForeground(NOTIFICATION_ID, buildNotification("Karta bağlanılıyor…"))
+                if (address.isNullOrEmpty()) {
+                    stopSelf()
+                } else {
+                    reconnectJob?.cancel()
+                    reconnectAttempt = 0
                     connectionManager.connect(address)
+                }
+            }
+            null -> {
+                // START_STICKY: sistem süreci öldürüp servisi yeniden başlattı. Son karta dön.
+                goForeground("Yeniden bağlanıyor…")
+                serviceScope.launch {
+                    val address = repository.userPrefs.lastAddressFlow.first()
+                    val userDisconnected = repository.userPrefs.isUserDisconnectedFlow.first()
+                    if (address.isNullOrEmpty() || userDisconnected) {
+                        stopSelf()
+                    } else if (connectionManager.connectionState.value is ConnectionState.Disconnected) {
+                        connectionManager.connect(address)
+                    }
                 }
             }
             ACTION_STOP -> {
@@ -143,6 +172,12 @@ class MeshBleService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun goForeground(text: String) {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(text), type)
     }
 
     override fun onBind(intent: Intent?): IBinder = binder

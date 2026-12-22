@@ -1,6 +1,11 @@
 package com.example.lorameshapp
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
@@ -8,9 +13,11 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.lorameshapp.ble.BleConnectionManager
 import com.example.lorameshapp.ble.BleScanner
 import com.example.lorameshapp.ble.SendEvent
+import com.example.lorameshapp.data.db.MessageEntity
 import com.example.lorameshapp.data.repository.MeshRepository
 import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.FoundDevice
+import com.example.lorameshapp.service.MeshBleService
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -18,7 +25,8 @@ class NetworksViewModel(app: Application) : AndroidViewModel(app) {
 
     val repository = MeshRepository.get(app)
     private val scanner = BleScanner(app)
-    private val connectionManager = BleConnectionManager(app, repository)
+    // Servisle AYNI yönetici: bağlantı servis içinde yaşar, arayüz sadece izler
+    private val connectionManager = BleConnectionManager.get(app)
 
     val devices: StateFlow<List<FoundDevice>> = scanner.devices
     val isScanning: StateFlow<Boolean> = scanner.isScanning
@@ -31,25 +39,48 @@ class NetworksViewModel(app: Application) : AndroidViewModel(app) {
     fun startScan() = scanner.startScan()
     fun stopScan() = scanner.stopScan()
 
+    // Bağlantıyı ön plan servisi kurar: uygulama kapansa da bağlı kalır, koparsa yeniden bağlanır
     fun connectToDevice(device: FoundDevice) {
-        connectionManager.connect(device.address)
+        requestBatteryOptimizationExemption()
+        MeshBleService.startService(getApplication(), device.address)
     }
 
     fun disconnectDevice() {
         connectionManager.disconnect()
+        MeshBleService.stopService(getApplication())
     }
 
     fun sendMessage(peerCardId: String, peerUserId: String, text: String) {
         connectionManager.sendMessage(peerCardId, peerUserId, text)
     }
 
+    fun resendMessage(msg: MessageEntity) {
+        connectionManager.resendMessage(msg)
+    }
+
     fun sendHello() {
         connectionManager.sendHello()
     }
 
+    // Ekran kapanınca sadece taramayı durdur; bağlantı serviste devam eder
     override fun onCleared() {
         scanner.stopScan()
-        connectionManager.disconnect()
+    }
+
+    // Arka planda bağlı kalabilmek için pil optimizasyonundan muafiyet iste.
+    // Kullanıcı karta bağlan dediğinde sorulur (eskiden her otomatik yeniden bağlanmada açılıyordu).
+    private fun requestBatteryOptimizationExemption() {
+        val app = getApplication<Application>()
+        val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (pm.isIgnoringBatteryOptimizations(app.packageName)) return
+        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${app.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            app.startActivity(intent)
+        } catch (_: Exception) {
+        }
     }
 
     companion object {

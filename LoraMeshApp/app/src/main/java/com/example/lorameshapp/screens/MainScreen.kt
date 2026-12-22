@@ -25,12 +25,16 @@ import com.example.lorameshapp.NetworksViewModel
 import com.example.lorameshapp.ble.SendEvent
 import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.shortName
+import com.example.lorameshapp.navigation.Routes
 import com.example.lorameshapp.ui.components.BottomBar
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen() {
+fun MainScreen(
+    openChatPeer: String? = null,
+    onOpenChatConsumed: () -> Unit = {}
+) {
     val navController = rememberNavController()
     val networksVm: NetworksViewModel = viewModel(factory = NetworksViewModel.Factory)
     val connectionState by networksVm.connectionState.collectAsState()
@@ -69,6 +73,14 @@ fun MainScreen() {
             }
         )
         return
+    }
+
+    // Bildirimden gelindiyse o kişinin sohbetini aç
+    LaunchedEffect(openChatPeer) {
+        if (openChatPeer != null) {
+            navController.navigate(Routes.chatDetail(openChatPeer)) { launchSingleTop = true }
+            onOpenChatConsumed()
+        }
     }
 
     val connectedCardId = (connectionState as? ConnectionState.Connected)?.meshId ?: "Yok"
