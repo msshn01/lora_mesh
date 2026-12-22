@@ -9,5 +9,7 @@ data class ContactEntity(
     val name: String,               // Takma ad (ör. "Ali")
     val cardId: String,             // 12 haneli hex kart kimliği (ör. "F024F99182C0")
     val lastHops: Int = 0,
-    val lastSeen: Long = System.currentTimeMillis()
+    val lastSeen: Long = System.currentTimeMillis(),
+    val cardLat: Double? = null,    // kişinin kartının konumu (coğrafi yönlendirme için); null = bilinmiyor
+    val cardLon: Double? = null
 )

@@ -54,6 +54,10 @@ class NetworksViewModel(app: Application) : AndroidViewModel(app) {
         connectionManager.sendMessage(peerCardId, peerUserId, text)
     }
 
+    fun setCardLocation(lat: Double?, lon: Double?) = connectionManager.setCardLocation(lat, lon)
+
+    fun setVirtualRange(meters: Int) = connectionManager.setVirtualRange(meters)
+
     fun resendMessage(msg: MessageEntity) {
         connectionManager.resendMessage(msg)
     }

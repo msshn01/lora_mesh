@@ -5,8 +5,10 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [ContactEntity::class, CardEntity::class, MessageEntity::class], version = 3, exportSchema = false)
+@Database(entities = [ContactEntity::class, CardEntity::class, MessageEntity::class], version = 4, exportSchema = false)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun contactDao(): ContactDao
@@ -17,6 +19,17 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        // 3 -> 4: kart ve kişi kartı konumları eklendi. Göç yazıldığı için mesaj geçmişi
+        // silinmez (eskiden şema değişince fallbackToDestructiveMigration her şeyi siliyordu).
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE contacts ADD COLUMN cardLat REAL")
+                db.execSQL("ALTER TABLE contacts ADD COLUMN cardLon REAL")
+                db.execSQL("ALTER TABLE cards ADD COLUMN lat REAL")
+                db.execSQL("ALTER TABLE cards ADD COLUMN lon REAL")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -24,7 +37,8 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "lora_mesh_database"
                 )
-                .fallbackToDestructiveMigration()
+                .addMigrations(MIGRATION_3_4)
+                .fallbackToDestructiveMigration(dropAllTables = true)   // sadece göçü olmayan çok eski sürümler için
                 .build()
                 INSTANCE = instance
                 instance

@@ -7,5 +7,7 @@ import androidx.room.PrimaryKey
 data class CardEntity(
     @PrimaryKey val cardId: String, // 12-hex
     val shortName: String,          // ör. "ESP-82C0"
-    val lastSeen: Long = System.currentTimeMillis()
+    val lastSeen: Long = System.currentTimeMillis(),
+    val lat: Double? = null,        // kartın konumu (SETLOC ile yazılan); null = bilinmiyor
+    val lon: Double? = null
 )

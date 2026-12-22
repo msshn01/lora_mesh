@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
+import com.example.lorameshapp.data.LastCard
 import com.example.lorameshapp.data.UserPrefs
 import com.example.lorameshapp.data.db.CardEntity
 import com.example.lorameshapp.data.db.ContactEntity
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -80,6 +82,11 @@ class BleConnectionManager private constructor(
 
         // Türkçe harfleri sadeleştirir, ASCII dışını atar. maxLen = Int.MAX_VALUE ile
         // kesmeden çağırılırsa arayüz gerçek uzunluğu görebilir.
+        // Konumu karta yazılacak biçime çevirir: "41.015137" ya da bilinmiyorsa "-"
+        fun locToken(v: Double?): String = v?.let { String.format(Locale.US, "%.6f", it) } ?: "-"
+
+        fun parseLocToken(t: String?): Double? = if (t == null || t == "-") null else t.toDoubleOrNull()
+
         fun normalizeText(input: String, maxLen: Int = MAX_TEXT_LEN): String {
             val replaced = input
                 .replace('ç', 'c').replace('Ç', 'C')
@@ -132,6 +139,7 @@ class BleConnectionManager private constructor(
     private sealed class Pending {
         object Hello : Pending()
         data class Send(val localId: Long) : Pending()
+        class Other(val cmd: String) : Pending()      // SETLOC / SETRANGE / PREV -> OK ya da ERR
     }
     private val pendingResponses = ConcurrentLinkedQueue<Pending>()
 
@@ -389,12 +397,37 @@ class BleConnectionManager private constructor(
         }
         scope.launch {
             repository.updateMessageStatus(msg.localId, MessageStatus.SENDING)
-            writeSend(msg.localId, msg.peerCardId, msg.peerUserId, msg.text)
+            // Kişi bu arada başka karta geçmiş olabilir (ACK ile öğrendik): güncel kartı kullan
+            val current = repository.getContact(msg.peerUserId)?.cardId?.takeIf { it.isNotBlank() }
+            writeSend(msg.localId, current ?: msg.peerCardId, msg.peerUserId, msg.text)
         }
     }
 
-    private fun writeSend(localId: Long, peerCardId: String, peerUserId: String, text: String) {
-        writeLine("SEND ${peerCardId.uppercase()} ${peerUserId.uppercase()} $text", Pending.Send(localId))
+    // SEND satırına alıcının kartının konumu da eklenir: kart paketi bu "pusulayla" yönlendirir.
+    // Konum bilinmiyorsa "-" gider ve kart taşkınla yollar.
+    private suspend fun writeSend(localId: Long, peerCardId: String, peerUserId: String, text: String) {
+        val card = peerCardId.uppercase()
+        val contact = repository.getContact(peerUserId.uppercase())
+        val loc = contact?.takeIf { it.cardId == card }
+        val lat = loc?.cardLat ?: repository.getCardById(card)?.lat
+        val lon = loc?.cardLon ?: repository.getCardById(card)?.lon
+        writeLine(
+            "SEND $card ${peerUserId.uppercase()} ${locToken(lat)} ${locToken(lon)} $text",
+            Pending.Send(localId)
+        )
+    }
+
+    // Bağlı kartın konumunu yazar (null = sil). Kart cevabı "OK SETLOC" ile gelir.
+    fun setCardLocation(lat: Double?, lon: Double?) {
+        if (_connectionState.value !is ConnectionState.Connected) return
+        val line = if (lat == null || lon == null) "SETLOC -" else "SETLOC ${locToken(lat)} ${locToken(lon)}"
+        writeLine(line, Pending.Other("SETLOC"))
+    }
+
+    // Sanal menzil (metre, 0 = kapalı): masa testinde çok atlamalı ağ kurmak için
+    fun setVirtualRange(meters: Int) {
+        if (_connectionState.value !is ConnectionState.Connected) return
+        writeLine("SETRANGE ${meters.coerceIn(0, 1_000_000)}", Pending.Other("SETRANGE"))
     }
 
     private fun writeLine(line: String, pending: Pending) {
@@ -500,24 +533,88 @@ class BleConnectionManager private constructor(
         if (parts.isEmpty()) return
 
         when (parts[0]) {
-            // ID <KART_12HEX> <KISI_8HEX>
+            // ID <KART_12HEX> <KISI_8HEX> <ENLEM> <BOYLAM> <MENZIL>
             "ID" -> {
                 popPending<Pending.Hello>()
                 if (parts.size >= 2) {
                     val cardId = parts[1].uppercase()
+                    val lat = parseLocToken(parts.getOrNull(3))
+                    val lon = parseLocToken(parts.getOrNull(4))
+                    val range = parts.getOrNull(5)?.toIntOrNull() ?: 0
+                    val firstHello = connectedCardId == null
                     connectedCardId = cardId
                     handshakeJob?.cancel()
-                    _connectionState.value = ConnectionState.Connected(cardId)
+                    _connectionState.value = ConnectionState.Connected(cardId, lat, lon, range)
                     addLog("Kart bağlantısı doğrulandı: ESP-${cardId.takeLast(4)} ($cardId)")
+                    repository.setCardLocation(cardId, lat, lon)
 
-                    repository.saveCard(
-                        CardEntity(
-                            cardId = cardId,
-                            shortName = "ESP-${cardId.takeLast(4)}",
-                            lastSeen = System.currentTimeMillis()
-                        )
-                    )
+                    // Başka bir karttan geldiysek eski kart(lar)a "artık buradayım" dedir:
+                    // eski kart bekleyen mesajlarımı ve sonraki mesajları buraya yönlendirsin.
+                    // Haber verilecek kartlar listede tutulur; kart "MOVED" ile onaylayınca silinir.
+                    // Böylece bildirim kaybolsa da (ya da araya üçüncü bir kart girse de)
+                    // bir sonraki bağlantıda yeniden denenir: A -> B -> C zincirinde A da B de öğrenir.
+                    if (firstHello) {
+                        val prefs = repository.userPrefs
+                        val prev = prefs.lastCardFlow.firstOrNull()
+                        val owed = prefs.owedCardsFlow.firstOrNull().orEmpty().toMutableList()
+                        if (prev != null && prev.cardId != cardId && owed.none { it.cardId == prev.cardId }) {
+                            owed.add(0, prev)
+                        }
+                        // Bu karta geri döndüysem ona haber gerekmez (HELLO yönlendirmeyi zaten kaldırır)
+                        owed.removeAll { it.cardId == cardId }
+                        prefs.saveOwedCards(owed)
+                        prefs.saveLastCard(LastCard(cardId, lat, lon))
+                        for (c in owed.take(UserPrefs.OWED_MAX)) {
+                            addLog("Önceki kart ESP-${c.cardId.takeLast(4)}: taşınma bildiriliyor")
+                            writeLine(
+                                "PREV ${c.cardId} ${locToken(c.lat)} ${locToken(c.lon)}",
+                                Pending.Other("PREV")
+                            )
+                        }
+                    }
                 }
+            }
+
+            // OK <KOMUT> ...  (SETLOC / SETRANGE / PREV kabul edildi)
+            "OK" -> {
+                popPending<Pending.Other>()
+                val state = _connectionState.value as? ConnectionState.Connected
+                when (parts.getOrNull(1)) {
+                    "SETLOC" -> {
+                        val lat = parseLocToken(parts.getOrNull(2))
+                        val lon = parseLocToken(parts.getOrNull(3))
+                        if (state != null) {
+                            _connectionState.value = state.copy(lat = lat, lon = lon)
+                            repository.setCardLocation(state.meshId, lat, lon)
+                            repository.userPrefs.saveLastCard(LastCard(state.meshId, lat, lon))
+                        }
+                        addLog("Kart konumu kaydedildi: ${locToken(lat)}, ${locToken(lon)}")
+                    }
+                    "SETRANGE" -> {
+                        val range = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                        if (state != null) _connectionState.value = state.copy(rangeM = range)
+                        addLog("Sanal menzil: $range m")
+                    }
+                    "PREV" -> {
+                        // Sadece "yola çıktı": asıl sonuç MOVED / MOVEFAIL ile gelir
+                        addLog("Eski karta taşınma bildirimi yola çıktı (ESP-${parts.getOrNull(2)?.takeLast(4)})")
+                    }
+                }
+            }
+
+            // MOVED <KART_12HEX>: eski kart taşındığımı kaydetti, artık ona haber gerekmez
+            "MOVED" -> {
+                val card = parts.getOrNull(1)?.uppercase() ?: return
+                val prefs = repository.userPrefs
+                val owed = prefs.owedCardsFlow.firstOrNull().orEmpty().filterNot { it.cardId == card }
+                prefs.saveOwedCards(owed)
+                addLog("Eski kart ESP-${card.takeLast(4)} taşınmayı onayladı")
+            }
+
+            // MOVEFAIL <KART_12HEX>: eski karttan cevap gelmedi; listede kalır, sonra yeniden denenir
+            "MOVEFAIL" -> {
+                val card = parts.getOrNull(1)?.uppercase() ?: return
+                addLog("Eski kart ESP-${card.takeLast(4)} cevap vermedi: sonraki bağlantıda yeniden denenecek")
             }
 
             // SENT <MSGID_4HEX> <KART_12HEX> <KISI_8HEX>
@@ -536,7 +633,7 @@ class BleConnectionManager private constructor(
                 }
             }
 
-            // STORED <MSGID_4HEX> <KISI_8HEX> <ATLAMA>
+            // STORED <MSGID_4HEX> <KISI_8HEX> <ATLAMA> <KART_12HEX> <ENLEM> <BOYLAM>
             "STORED" -> {
                 if (parts.size >= 4) {
                     val msgIdHex = parts[1]
@@ -548,37 +645,35 @@ class BleConnectionManager private constructor(
                     if (latestMsg != null && latestMsg.status != MessageStatus.DELIVERED) {
                         repository.updateMessageStatusAndHops(latestMsg.localId, MessageStatus.STORED, hops)
                     }
+                    // Mesajı saklayan kart = kişinin şu anki kartı (taşındıysa yeni kart)
+                    updateContactCard(targetUserId, parts.getOrNull(4), parts.getOrNull(5), parts.getOrNull(6), hops, null)
                     _sendEvents.emit(SendEvent.Stored(msgIdHex, targetUserId, hops))
                 }
             }
 
-            // ACK <MSGID_4HEX> <KISI_8HEX> <ATLAMA> <ad> (split limit = 5)
+            // ACK <MSGID_4HEX> <KISI_8HEX> <ATLAMA> <KART_12HEX> <ENLEM> <BOYLAM> <ad> (split limit = 8)
             "ACK" -> {
-                val ackParts = line.split(" ", limit = 5)
+                val ackParts = line.split(" ", limit = 8)
                 if (ackParts.size >= 4) {
                     val msgIdHex = ackParts[1]
                     val fromUserId = ackParts[2].uppercase()
                     val hops = ackParts[3].toIntOrNull() ?: 0
                     val msgId = msgIdHex.toIntOrNull(16) ?: 0
-                    val name = if (ackParts.size > 4) ackParts[4] else shortName(fromUserId)
+                    val name = ackParts.getOrNull(7)?.trim().orEmpty()
 
                     val latestMsg = repository.getLatestMessageByMsgIdAndUser(msgId, fromUserId)
                     if (latestMsg != null && latestMsg.status != MessageStatus.DELIVERED) {
                         repository.updateMessageStatusAndHops(latestMsg.localId, MessageStatus.DELIVERED, hops)
                     }
 
-                    val existing = repository.getContact(fromUserId)
-                    repository.saveContact(
-                        ContactEntity(
-                            userId = fromUserId,
-                            name = if (name.isNotBlank()) name else (existing?.name ?: shortName(fromUserId)),
-                            cardId = existing?.cardId ?: latestMsg?.peerCardId ?: connectedCardId ?: "",
-                            lastHops = hops,
-                            lastSeen = System.currentTimeMillis()
-                        )
+                    // Teslim eden kart = kişinin GÜNCEL kartı. Kişi taşınmışsa burada öğreniriz
+                    // ve sonraki mesajlar eski karta uğramadan doğrudan yeni karta gider.
+                    updateContactCard(
+                        fromUserId, ackParts.getOrNull(4), ackParts.getOrNull(5), ackParts.getOrNull(6),
+                        hops, name.ifBlank { null }, fallbackCard = latestMsg?.peerCardId
                     )
 
-                    _sendEvents.emit(SendEvent.Ack(msgIdHex, fromUserId, hops, name))
+                    _sendEvents.emit(SendEvent.Ack(msgIdHex, fromUserId, hops, name.ifBlank { shortName(fromUserId) }))
                 }
             }
 
@@ -596,18 +691,20 @@ class BleConnectionManager private constructor(
                 }
             }
 
-            // MSG <MSGID_4HEX> <KIMDEN_8HEX> <KART_12HEX> <ATLAMA> <SON_AKTARAN_12HEX|-> <ad>|<metin> (split limit = 7)
+            // MSG <MSGID_4HEX> <KIMDEN_8HEX> <KART_12HEX> <ATLAMA> <SON_AKTARAN|-> <ENLEM> <BOYLAM> <ad>|<metin>
             "MSG" -> {
-                val msgParts = line.split(" ", limit = 7)
-                if (msgParts.size >= 7) {
+                val msgParts = line.split(" ", limit = 9)
+                if (msgParts.size >= 9) {
                     val msgIdHex = msgParts[1]
                     val senderUserId = msgParts[2].uppercase()
                     val cardId = msgParts[3].uppercase()
                     val hops = msgParts[4].toIntOrNull() ?: 0
                     val relayStr = msgParts[5]
                     val relayCardId = if (relayStr == "-") null else relayStr.uppercase()
+                    val senderLat = parseLocToken(msgParts[6])
+                    val senderLon = parseLocToken(msgParts[7])
 
-                    val rest = msgParts[6]
+                    val rest = msgParts[8]
                     val splitIdx = rest.indexOf('|')
                     val senderName = if (splitIdx != -1) rest.substring(0, splitIdx).trim() else shortName(senderUserId)
                     val text = if (splitIdx != -1) rest.substring(splitIdx + 1).trim() else rest
@@ -619,12 +716,14 @@ class BleConnectionManager private constructor(
                         return
                     }
 
-                    // Save sender's card to CardEntity
+                    // Gönderenin kartı ve konumu her mesajla gelir: rehber kendiliğinden güncel kalır
                     repository.saveCard(
                         CardEntity(
                             cardId = cardId,
                             shortName = "ESP-${cardId.takeLast(4)}",
-                            lastSeen = System.currentTimeMillis()
+                            lastSeen = System.currentTimeMillis(),
+                            lat = senderLat,
+                            lon = senderLon
                         )
                     )
 
@@ -635,7 +734,9 @@ class BleConnectionManager private constructor(
                             name = if (senderName.isNotBlank() && senderName != senderUserId) senderName else (existingContact?.name ?: shortName(senderUserId)),
                             cardId = cardId,
                             lastHops = hops,
-                            lastSeen = System.currentTimeMillis()
+                            lastSeen = System.currentTimeMillis(),
+                            cardLat = senderLat,
+                            cardLon = senderLon
                         )
                     )
 
@@ -689,10 +790,38 @@ class BleConnectionManager private constructor(
                         repository.updateMessageStatus(pending.localId, MessageStatus.FAILED)
                         _sendEvents.emit(SendEvent.Error(errText))
                     }
+                    is Pending.Other -> {
+                        addLog("${pending.cmd} reddedildi: $errText")
+                        _sendEvents.emit(SendEvent.Error("${pending.cmd}: $errText"))
+                    }
                     null -> addLog("Beklenmeyen ERR (bekleyen komut yok)")
                 }
             }
         }
+    }
+
+    // ACK/STORED'dan gelen "kişi şu kartta" bilgisini rehbere yazar
+    private suspend fun updateContactCard(
+        userId: String, cardTok: String?, latTok: String?, lonTok: String?,
+        hops: Int, name: String?, fallbackCard: String? = null
+    ) {
+        val existing = repository.getContact(userId)
+        val reported = cardTok?.uppercase()?.takeIf { it.length == 12 }
+        val cardId = reported ?: existing?.cardId ?: fallbackCard ?: connectedCardId ?: ""
+        if (reported != null && existing != null && existing.cardId.isNotBlank() && existing.cardId != reported) {
+            addLog("${existing.name} taşınmış: ESP-${existing.cardId.takeLast(4)} -> ESP-${reported.takeLast(4)}")
+        }
+        repository.saveContact(
+            ContactEntity(
+                userId = userId,
+                name = name ?: existing?.name ?: shortName(userId),
+                cardId = cardId,
+                lastHops = hops,
+                lastSeen = System.currentTimeMillis(),
+                cardLat = if (reported != null) parseLocToken(latTok) else existing?.cardLat,
+                cardLon = if (reported != null) parseLocToken(lonTok) else existing?.cardLon
+            )
+        )
     }
 
     private fun addLog(text: String) {

@@ -18,6 +18,8 @@ data class UserData(
     val salt: String?
 )
 
+data class LastCard(val cardId: String, val lat: Double?, val lon: Double?)
+
 class UserPrefs(private val context: Context) {
 
     companion object {
@@ -26,6 +28,13 @@ class UserPrefs(private val context: Context) {
         val KEY_SALT = stringPreferencesKey("user_salt")
         val KEY_LAST_ADDRESS = stringPreferencesKey("last_address")
         val KEY_USER_DISCONNECTED = androidx.datastore.preferences.core.booleanPreferencesKey("user_disconnected")
+        // En son bağlanılan KART (BLE adresi değil): başka karta geçince eski karta haber vermek için
+        val KEY_LAST_CARD_ID = stringPreferencesKey("last_card_id")
+        val KEY_LAST_CARD_LAT = stringPreferencesKey("last_card_lat")
+        val KEY_LAST_CARD_LON = stringPreferencesKey("last_card_lon")
+        // Taşındığımı henüz onaylamamış eski kartlar: "id;lat;lon|id;lat;lon"
+        val KEY_OWED_CARDS = stringPreferencesKey("owed_prev_cards")
+        const val OWED_MAX = 5
 
         // Restrict to [A-Za-z0-9 ] only, trim leading/trailing spaces, max 12 chars
         fun sanitizeNickname(input: String): String {
@@ -78,6 +87,43 @@ class UserPrefs(private val context: Context) {
 
     val lastAddressFlow: Flow<String?> = context.dataStore.data.map { prefs -> prefs[KEY_LAST_ADDRESS] }
     val isUserDisconnectedFlow: Flow<Boolean> = context.dataStore.data.map { prefs -> prefs[KEY_USER_DISCONNECTED] ?: false }
+
+    val lastCardFlow: Flow<LastCard?> = context.dataStore.data.map { prefs ->
+        prefs[KEY_LAST_CARD_ID]?.let { id ->
+            LastCard(id, prefs[KEY_LAST_CARD_LAT]?.toDoubleOrNull(), prefs[KEY_LAST_CARD_LON]?.toDoubleOrNull())
+        }
+    }
+
+    suspend fun saveLastCard(card: LastCard) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_LAST_CARD_ID] = card.cardId
+            if (card.lat != null && card.lon != null) {
+                prefs[KEY_LAST_CARD_LAT] = card.lat.toString()
+                prefs[KEY_LAST_CARD_LON] = card.lon.toString()
+            } else {
+                prefs.remove(KEY_LAST_CARD_LAT)
+                prefs.remove(KEY_LAST_CARD_LON)
+            }
+        }
+    }
+
+    // Taşındığımı haber vermem gereken eski kartlar (MOVED onayı gelene kadar listede kalır)
+    val owedCardsFlow: Flow<List<LastCard>> = context.dataStore.data.map { prefs ->
+        prefs[KEY_OWED_CARDS].orEmpty().split('|').mapNotNull { item ->
+            val f = item.split(';')
+            if (f.size != 3 || f[0].isBlank()) null
+            else LastCard(f[0], f[1].toDoubleOrNull(), f[2].toDoubleOrNull())
+        }
+    }
+
+    suspend fun saveOwedCards(cards: List<LastCard>) {
+        context.dataStore.edit { prefs ->
+            val text = cards.take(OWED_MAX).joinToString("|") { c ->
+                "${c.cardId};${c.lat?.toString() ?: ""};${c.lon?.toString() ?: ""}"
+            }
+            if (text.isEmpty()) prefs.remove(KEY_OWED_CARDS) else prefs[KEY_OWED_CARDS] = text
+        }
+    }
 
     suspend fun saveLastAddress(address: String?) {
         context.dataStore.edit { prefs ->

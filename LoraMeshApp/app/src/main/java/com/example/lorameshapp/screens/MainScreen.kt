@@ -27,6 +27,7 @@ import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.shortName
 import com.example.lorameshapp.navigation.Routes
 import com.example.lorameshapp.ui.components.BottomBar
+import com.example.lorameshapp.util.LocationUtil
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -83,7 +84,10 @@ fun MainScreen(
         }
     }
 
-    val connectedCardId = (connectionState as? ConnectionState.Connected)?.meshId ?: "Yok"
+    val connected = connectionState as? ConnectionState.Connected
+    val connectedCardId = connected?.meshId ?: "Yok"
+    // Kartın konumu kimlikte paylaşılır: karşı taraf mesajı bu konuma doğru yönlendirir
+    val cardLocStr = LocationUtil.format(connected?.lat, connected?.lon)
     val profileTitle = "${userData.nickname} · ${userData.userId}"
     val statusText = when (val state = connectionState) {
         is ConnectionState.Disconnected -> "Bağlı değil"
@@ -113,7 +117,9 @@ fun MainScreen(
     }
 
     if (showIdentityDialog) {
-        val identityStr = "${userData.nickname} · Kart: $connectedCardId · Kişi: ${userData.userId}"
+        val identityStr = "${userData.nickname} · Kart: $connectedCardId" +
+            (cardLocStr?.let { " · Konum: $it" } ?: "") +
+            " · Kişi: ${userData.userId}"
         var isEditing by remember { mutableStateOf(false) }
         var editNickname by remember { mutableStateOf(userData.nickname ?: "") }
         val sanitizedEdit = com.example.lorameshapp.data.UserPrefs.sanitizeNickname(editNickname)
@@ -171,6 +177,11 @@ fun MainScreen(
                         Text("Kişi ID: ${userData.userId}", fontFamily = FontFamily.Monospace, fontSize = 14.sp)
                         Spacer(Modifier.height(4.dp))
                         Text("Bağlı Kart: $connectedCardId", fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Kart Konumu: ${cardLocStr ?: "ayarlanmamış (Ağlar'dan ayarla)"}",
+                            fontFamily = FontFamily.Monospace, fontSize = 14.sp
+                        )
                         Spacer(Modifier.height(12.dp))
                         Text(identityStr, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

@@ -39,12 +39,29 @@ class MeshRepository private constructor(context: Context) {
     fun getUnreadCountFlow(peerUserId: String): Flow<Int> =
         messageDao.getUnreadCountFlow(peerUserId)
 
+    // Konumu bilinmeyen (null) bir kayıt, aynı karttaki eski bilinen konumu silmesin
     suspend fun saveContact(contact: ContactEntity) {
-        contactDao.upsertContact(contact)
+        val old = contactDao.getContactById(contact.userId)
+        val keepLoc = contact.cardLat == null && old != null && old.cardId == contact.cardId
+        contactDao.upsertContact(
+            if (keepLoc) contact.copy(cardLat = old!!.cardLat, cardLon = old.cardLon) else contact
+        )
     }
 
     suspend fun saveCard(card: CardEntity) {
-        cardDao.upsertCard(card)
+        val old = cardDao.getCardById(card.cardId)
+        cardDao.upsertCard(
+            if (card.lat == null && old != null) card.copy(lat = old.lat, lon = old.lon) else card
+        )
+    }
+
+    // Kart konumunu açıkça değiştir/sil (SETLOC cevabı): birleştirme yapmaz
+    suspend fun setCardLocation(cardId: String, lat: Double?, lon: Double?) {
+        val old = cardDao.getCardById(cardId)
+        cardDao.upsertCard(
+            (old ?: CardEntity(cardId = cardId, shortName = "ESP-${cardId.takeLast(4)}"))
+                .copy(lat = lat, lon = lon, lastSeen = System.currentTimeMillis())
+        )
     }
 
     suspend fun getCardById(cardId: String): CardEntity? {

@@ -17,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -29,6 +30,7 @@ import com.example.lorameshapp.data.db.CardEntity
 import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.FoundDevice
 import com.example.lorameshapp.model.shortName
+import com.example.lorameshapp.util.LocationUtil
 import kotlinx.coroutines.launch
 
 val blePermissions: Array<String> =
@@ -49,6 +51,7 @@ fun NetworksScreen(
     val scope = rememberCoroutineScope()
 
     var onlyNodes by remember { mutableStateOf(false) }
+    var showCardSettings by remember { mutableStateOf(false) }
     var permissionDenied by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -104,24 +107,48 @@ fun NetworksScreen(
     Column(Modifier.fillMaxSize().padding(16.dp)) {
 
         if (connectionState is ConnectionState.Connected) {
-            val connectedMeshId = (connectionState as ConnectionState.Connected).meshId
+            val conn = connectionState as ConnectionState.Connected
+            val connectedMeshId = conn.meshId
+            val locStr = LocationUtil.format(conn.lat, conn.lon)
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
             ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Bağlı Kart: ${shortName(connectedMeshId)}", fontWeight = FontWeight.Bold)
-                        Text(connectedMeshId, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Bağlı Kart: ${shortName(connectedMeshId)}", fontWeight = FontWeight.Bold)
+                            Text(connectedMeshId, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        OutlinedButton(onClick = { vm.disconnectDevice() }) {
+                            Text("Kes")
+                        }
                     }
-                    OutlinedButton(onClick = { vm.disconnectDevice() }) {
-                        Text("Kes")
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Konum: ${locStr ?: "ayarlanmamış — mesajlar her yöne yayılır"}",
+                        fontSize = 12.sp, fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        "Sanal menzil: " + if (conn.rangeM > 0) "${conn.rangeM} m" else "kapalı",
+                        fontSize = 12.sp, fontFamily = FontFamily.Monospace
+                    )
+                    TextButton(onClick = { showCardSettings = true }) {
+                        Text("Konum / Menzil Ayarla")
                     }
                 }
+            }
+            if (showCardSettings) {
+                CardSettingsDialog(
+                    current = conn,
+                    onDismiss = { showCardSettings = false },
+                    onSave = { lat, lon, range ->
+                        if (lat != conn.lat || lon != conn.lon) vm.setCardLocation(lat, lon)
+                        if (range != conn.rangeM) vm.setVirtualRange(range)
+                        showCardSettings = false
+                    }
+                )
             }
         } else if (connectionState is ConnectionState.Connecting) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 12.dp))
@@ -252,4 +279,95 @@ fun SignalBars(rssi: Int) {
             )
         }
     }
+}
+
+
+// Bağlı kartın konumu ve sanal menzili. Konum elle yazılabilir (masa testinde sanal konumlar)
+// ya da telefonun GPS'inden alınır (sahada kartın yanında dururken).
+@Composable
+fun CardSettingsDialog(
+    current: ConnectionState.Connected,
+    onDismiss: () -> Unit,
+    onSave: (lat: Double?, lon: Double?, rangeM: Int) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var locInput by remember { mutableStateOf(LocationUtil.format(current.lat, current.lon) ?: "") }
+    var rangeInput by remember { mutableStateOf(if (current.rangeM > 0) current.rangeM.toString() else "") }
+    var locating by remember { mutableStateOf(false) }
+    var locError by remember { mutableStateOf<String?>(null) }
+
+    val parsed = remember(locInput) { LocationUtil.parseLatLon(locInput) }
+    val locInvalid = locInput.isNotBlank() && parsed == null
+    val range = rangeInput.toIntOrNull()
+    val rangeInvalid = rangeInput.isNotBlank() && (range == null || range < 0 || range > 1_000_000)
+
+    val fetchLocation: () -> Unit = {
+        locating = true
+        locError = null
+        scope.launch {
+            val loc = LocationUtil.currentLocation(context)
+            locating = false
+            if (loc != null) locInput = LocationUtil.format(loc.latitude, loc.longitude) ?: ""
+            else locError = "Konum alınamadı (GPS kapalı olabilir)"
+        }
+    }
+    val locationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.any { it }) fetchLocation() else locError = "Konum izni verilmedi"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Kart Ayarları — ${shortName(current.meshId)}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Kartın konumu kimliğinle paylaşılır; sana yazan mesajı bu konuma doğru yönlendirir. " +
+                        "Kartlar sabit durduğu için bir kez ayarlamak yeterli.",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = locInput,
+                    onValueChange = { locInput = it.take(32) },
+                    label = { Text("Konum (enlem, boylam)") },
+                    placeholder = { Text("41.015137, 28.979530") },
+                    isError = locInvalid,
+                    supportingText = { Text(locError ?: if (locInvalid) "Biçim: enlem, boylam" else "Boş bırakılırsa konum silinir") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = {
+                        locationPermission.launch(
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        )
+                    },
+                    enabled = !locating,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (locating) "Konum alınıyor…" else "Telefonun konumunu kullan")
+                }
+                OutlinedTextField(
+                    value = rangeInput,
+                    onValueChange = { rangeInput = it.filter(Char::isDigit).take(7) },
+                    label = { Text("Sanal menzil (metre)") },
+                    isError = rangeInvalid,
+                    supportingText = {
+                        Text("Masa testi için: konumlara göre bu mesafeden uzaktaki kartlar duyulmaz. Boş/0 = kapalı")
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(parsed?.first, parsed?.second, range ?: 0) },
+                enabled = !locInvalid && !rangeInvalid && !locating
+            ) { Text("Karta Kaydet") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("İptal") } }
+    )
 }

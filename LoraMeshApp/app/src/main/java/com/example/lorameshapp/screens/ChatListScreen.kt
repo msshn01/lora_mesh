@@ -28,6 +28,7 @@ import com.example.lorameshapp.data.db.MessageEntity
 import com.example.lorameshapp.data.db.MessageStatus
 import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.shortName
+import com.example.lorameshapp.util.LocationUtil
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -214,6 +215,9 @@ fun NewChatDialog(
     var cardIdInput by remember { mutableStateOf("") }
     var userIdInput by remember { mutableStateOf("") }
     var nameInput by remember { mutableStateOf("") }
+    var locInput by remember { mutableStateOf("") }   // "enlem, boylam" (opsiyonel)
+    val parsedLoc = remember(locInput) { LocationUtil.parseLatLon(locInput) }
+    val locInvalid = locInput.isNotBlank() && parsedLoc == null
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -234,6 +238,8 @@ fun NewChatDialog(
 
                         if (cardMatch != null) cardIdInput = cardMatch.groupValues[1].uppercase()
                         if (userMatch != null) userIdInput = userMatch.groupValues[1].uppercase()
+                        val locMatch = Regex("Konum[:\\s]*(-?[0-9.]+\\s*,\\s*-?[0-9.]+)", RegexOption.IGNORE_CASE).find(clipText)
+                        if (locMatch != null) locInput = locMatch.groupValues[1]
 
                         val parts = clipText.split("·", "|", "-")
                         if (parts.isNotEmpty()) {
@@ -245,7 +251,7 @@ fun NewChatDialog(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Pano'dan Yapıştır (Kart: ... · Kişi: ...)")
+                    Text("Pano'dan Yapıştır (Kart · Konum · Kişi)")
                 }
 
                 OutlinedTextField(
@@ -271,6 +277,22 @@ fun NewChatDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                OutlinedTextField(
+                    value = locInput,
+                    onValueChange = { locInput = it.take(32) },
+                    label = { Text("Kart Konumu (Opsiyonel)") },
+                    placeholder = { Text("41.015137, 28.979530") },
+                    supportingText = {
+                        Text(
+                            if (locInvalid) "Biçim: enlem, boylam"
+                            else "Bilinirse mesaj doğrudan o yöne gider; yoksa her yöne yayılır"
+                        )
+                    },
+                    isError = locInvalid,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
@@ -291,19 +313,23 @@ fun NewChatDialog(
                                 return@launch
                             }
 
+                            // Konum girilmediyse o kartın bildiğimiz konumu kullanılır (varsa)
+                            val knownCard = networksVm.repository.getCardById(cleanCard)
                             networksVm.repository.saveContact(
                                 ContactEntity(
                                     userId = cleanUser,
                                     name = cleanName,
                                     cardId = cleanCard,
-                                    lastSeen = System.currentTimeMillis()
+                                    lastSeen = System.currentTimeMillis(),
+                                    cardLat = parsedLoc?.first ?: knownCard?.lat,
+                                    cardLon = parsedLoc?.second ?: knownCard?.lon
                                 )
                             )
                             onStartChat(cleanUser)
                         }
                     }
                 },
-                enabled = cardIdInput.length == 12 && userIdInput.length == 8
+                enabled = cardIdInput.length == 12 && userIdInput.length == 8 && !locInvalid
             ) {
                 Text("Sohbet Aç")
             }
