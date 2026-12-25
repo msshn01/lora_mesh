@@ -11,6 +11,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +25,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -48,6 +53,7 @@ fun NetworksScreen(
     val devices by vm.devices.collectAsState()
     val isScanning by vm.isScanning.collectAsState()
     val connectionState by vm.connectionState.collectAsState()
+    val isAdmin by vm.isAdmin.collectAsState()
     val scope = rememberCoroutineScope()
 
     var onlyNodes by remember { mutableStateOf(false) }
@@ -126,6 +132,13 @@ fun NetworksScreen(
                         }
                     }
                     Spacer(Modifier.height(6.dp))
+                    if (!conn.claimed) {
+                        Text(
+                            "Bu kart henüz kurulmamış. Kartı kuran kişi yer adını ve konumu girmeli.",
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    conn.label?.let { Text("Yer: $it", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
                     Text(
                         "Konum: ${locStr ?: "ayarlanmamış — mesajlar her yöne yayılır"}",
                         fontSize = 12.sp, fontFamily = FontFamily.Monospace
@@ -135,19 +148,16 @@ fun NetworksScreen(
                         fontSize = 12.sp, fontFamily = FontFamily.Monospace
                     )
                     TextButton(onClick = { showCardSettings = true }) {
-                        Text("Konum / Menzil Ayarla")
+                        Text(if (conn.claimed) "Kart Kur / Yönet" else "Kart Kur")
                     }
                 }
             }
             if (showCardSettings) {
-                CardSettingsDialog(
+                CardSetupDialog(
+                    vm = vm,
                     current = conn,
-                    onDismiss = { showCardSettings = false },
-                    onSave = { lat, lon, range ->
-                        if (lat != conn.lat || lon != conn.lon) vm.setCardLocation(lat, lon)
-                        if (range != conn.rangeM) vm.setVirtualRange(range)
-                        showCardSettings = false
-                    }
+                    isAdmin = isAdmin,
+                    onDismiss = { showCardSettings = false }
                 )
             }
         } else if (connectionState is ConnectionState.Connecting) {
@@ -282,20 +292,167 @@ fun SignalBars(rssi: Int) {
 }
 
 
-// Bağlı kartın konumu ve sanal menzili. Konum elle yazılabilir (masa testinde sanal konumlar)
+// "Kart Kur": kartın yer adı, konumu ve menzili sadece kartı kuran kişi (yönetici) tarafından
+// değiştirilebilir. Üç durum var:
+//   1) Kart kurulmamış: kartın ekranındaki 6 haneli kod + yeni şifre ile kur (kartın yanında olmak gerekir)
+//   2) Kurulu, giriş yok: yönetici şifresiyle giriş
+//   3) Giriş yapıldı: yer adı, konum, menzil, şifre değiştirme
+@Composable
+fun CardSetupDialog(
+    vm: NetworksViewModel,
+    current: ConnectionState.Connected,
+    isAdmin: Boolean,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var info by remember { mutableStateOf<String?>(null) }
+
+    // Ortak: komutu çalıştır, meşgulken düğmeleri kapat, hatayı göster
+    fun run(block: suspend () -> String?, onOk: () -> Unit = {}) {
+        busy = true
+        error = null
+        info = null
+        scope.launch {
+            val e = block()
+            busy = false
+            if (e == null) onOk() else error = e
+        }
+    }
+
+    val title = when {
+        !current.claimed -> "Kartı Kur — ${shortName(current.meshId)}"
+        !isAdmin -> "Yönetici Girişi — ${shortName(current.meshId)}"
+        else -> "Kart Ayarları — ${shortName(current.meshId)}"
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(title) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when {
+                    !current.claimed -> ClaimStep(busy) { code, pw -> run({ vm.claimCard(code, pw) }) }
+                    !isAdmin -> LoginStep(busy) { pw -> run({ vm.adminLogin(pw) }) }
+                    else -> AdminSettings(
+                        current = current,
+                        busy = busy,
+                        onSave = { label, lat, lon, range ->
+                            run({
+                                // Sadece değişenleri yolla; ilk hatada dur
+                                var e: String? = null
+                                if (label != current.label) e = vm.setCardLabel(label)
+                                if (e == null && (lat != current.lat || lon != current.lon)) e = vm.setCardLocation(lat, lon)
+                                if (e == null && range != current.rangeM) e = vm.setVirtualRange(range)
+                                e
+                            }, onOk = { info = "Kaydedildi" })
+                        },
+                        onChangePassword = { pw ->
+                            run({ vm.changeAdminPassword(pw) }, onOk = { info = "Şifre değiştirildi" })
+                        }
+                    )
+                }
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+                info?.let { Text(it, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Kapat") } }
+    )
+}
+
+private const val MIN_PASSWORD = 6
+
+@Composable
+private fun PasswordField(value: String, onChange: (String) -> Unit, label: String, isError: Boolean = false) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { onChange(it.take(32)) },
+        label = { Text(label) },
+        singleLine = true,
+        isError = isError,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun ClaimStep(busy: Boolean, onClaim: (code: String, password: String) -> Unit) {
+    var code by remember { mutableStateOf("") }
+    var pw by remember { mutableStateOf("") }
+    var pw2 by remember { mutableStateOf("") }
+    val mismatch = pw2.isNotEmpty() && pw != pw2
+    Text(
+        "Kartın ekranında \"KURULUM KODU\" ile 6 haneli bir kod yazıyor. Kodu ve bu kart için " +
+            "bir yönetici şifresi gir. Bundan sonra yer adı, konum ve menzili sadece bu şifreyi bilen değiştirebilir.",
+        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    OutlinedTextField(
+        value = code,
+        onValueChange = { code = it.filter(Char::isDigit).take(6) },
+        label = { Text("Kurulum kodu (kartın ekranında)") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+        modifier = Modifier.fillMaxWidth()
+    )
+    PasswordField(pw, { pw = it }, "Yeni yönetici şifresi (en az $MIN_PASSWORD karakter)")
+    PasswordField(pw2, { pw2 = it }, "Şifre (tekrar)", isError = mismatch)
+    if (mismatch) Text("Şifreler aynı değil", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+    Button(
+        onClick = { onClaim(code, pw) },
+        enabled = !busy && code.length == 6 && pw.length >= MIN_PASSWORD && pw == pw2,
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Kartı Kur") }
+    Text(
+        "Şifre unutulursa kartın BOOT düğmesine 5 saniye basılı tutun: şifre silinir ve kart yeniden kurulabilir.",
+        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
+private fun LoginStep(busy: Boolean, onLogin: (password: String) -> Unit) {
+    var pw by remember { mutableStateOf("") }
+    Text(
+        "Bu kart kurulmuş. Yer adını, konumu ya da menzili değiştirmek için kartı kuran kişinin şifresi gerekir.",
+        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    PasswordField(pw, { pw = it }, "Yönetici şifresi")
+    Button(
+        onClick = { onLogin(pw) },
+        enabled = !busy && pw.isNotEmpty(),
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Giriş Yap") }
+    Text(
+        "Şifre telefondan karta düz yazı olarak gitmez. 5 yanlış denemede kart 5 dakika kilitlenir.",
+        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+// Yönetici ayarları. Konum elle yazılabilir (masa testinde sanal konumlar)
 // ya da telefonun GPS'inden alınır (sahada kartın yanında dururken).
 @Composable
-fun CardSettingsDialog(
+private fun AdminSettings(
     current: ConnectionState.Connected,
-    onDismiss: () -> Unit,
-    onSave: (lat: Double?, lon: Double?, rangeM: Int) -> Unit
+    busy: Boolean,
+    onSave: (label: String?, lat: Double?, lon: Double?, rangeM: Int) -> Unit,
+    onChangePassword: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var labelInput by remember { mutableStateOf(current.label ?: "") }
     var locInput by remember { mutableStateOf(LocationUtil.format(current.lat, current.lon) ?: "") }
     var rangeInput by remember { mutableStateOf(if (current.rangeM > 0) current.rangeM.toString() else "") }
     var locating by remember { mutableStateOf(false) }
     var locError by remember { mutableStateOf<String?>(null) }
+    var showPw by remember { mutableStateOf(false) }
+    var pw by remember { mutableStateOf("") }
+    var pw2 by remember { mutableStateOf("") }
 
     val parsed = remember(locInput) { LocationUtil.parseLatLon(locInput) }
     val locInvalid = locInput.isNotBlank() && parsed == null
@@ -318,56 +475,69 @@ fun CardSettingsDialog(
         if (results.values.any { it }) fetchLocation() else locError = "Konum izni verilmedi"
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Kart Ayarları — ${shortName(current.meshId)}") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Kartın konumu kimliğinle paylaşılır; sana yazan mesajı bu konuma doğru yönlendirir. " +
-                        "Kartlar sabit durduğu için bir kez ayarlamak yeterli.",
-                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = locInput,
-                    onValueChange = { locInput = it.take(32) },
-                    label = { Text("Konum (enlem, boylam)") },
-                    placeholder = { Text("41.015137, 28.979530") },
-                    isError = locInvalid,
-                    supportingText = { Text(locError ?: if (locInvalid) "Biçim: enlem, boylam" else "Boş bırakılırsa konum silinir") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedButton(
-                    onClick = {
-                        locationPermission.launch(
-                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-                        )
-                    },
-                    enabled = !locating,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(if (locating) "Konum alınıyor…" else "Telefonun konumunu kullan")
-                }
-                OutlinedTextField(
-                    value = rangeInput,
-                    onValueChange = { rangeInput = it.filter(Char::isDigit).take(7) },
-                    label = { Text("Sanal menzil (metre)") },
-                    isError = rangeInvalid,
-                    supportingText = {
-                        Text("Masa testi için: konumlara göre bu mesafeden uzaktaki kartlar duyulmaz. Boş/0 = kapalı")
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(parsed?.first, parsed?.second, range ?: 0) },
-                enabled = !locInvalid && !rangeInvalid && !locating
-            ) { Text("Karta Kaydet") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("İptal") } }
+    Text(
+        "Yer adı ve konum kimlikle paylaşılır: yer adı insanlara kartın nerede olduğunu söyler, " +
+            "konum mesajları bu karta doğru yönlendirir. Kartlar sabit durduğu için bir kez ayarlamak yeterli.",
+        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
+    OutlinedTextField(
+        value = labelInput,
+        onValueChange = { labelInput = it.take(24) },
+        label = { Text("Yer adı / adres") },
+        placeholder = { Text("Sanayi Camii onu") },
+        supportingText = { Text("En fazla 24 karakter. Türkçe harfler sadeleştirilir.") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+    OutlinedTextField(
+        value = locInput,
+        onValueChange = { locInput = it.take(32) },
+        label = { Text("Konum (enlem, boylam)") },
+        placeholder = { Text("38.355400, 38.309500") },
+        isError = locInvalid,
+        supportingText = { Text(locError ?: if (locInvalid) "Biçim: enlem, boylam" else "Boş bırakılırsa konum silinir") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+    OutlinedButton(
+        onClick = {
+            locationPermission.launch(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            )
+        },
+        enabled = !locating && !busy,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(if (locating) "Konum alınıyor…" else "Telefonun konumunu kullan")
+    }
+    OutlinedTextField(
+        value = rangeInput,
+        onValueChange = { rangeInput = it.filter(Char::isDigit).take(7) },
+        label = { Text("Sanal menzil (metre)") },
+        isError = rangeInvalid,
+        supportingText = {
+            Text("Masa testi için: konumlara göre bu mesafeden uzaktaki kartlar duyulmaz. Boş/0 = kapalı")
+        },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Button(
+        onClick = { onSave(labelInput.trim().ifEmpty { null }, parsed?.first, parsed?.second, range ?: 0) },
+        enabled = !busy && !locInvalid && !rangeInvalid && !locating,
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Karta Kaydet") }
+
+    TextButton(onClick = { showPw = !showPw }) {
+        Text(if (showPw) "Şifre değiştirmeyi gizle" else "Yönetici şifresini değiştir")
+    }
+    if (showPw) {
+        val mismatch = pw2.isNotEmpty() && pw != pw2
+        PasswordField(pw, { pw = it }, "Yeni şifre (en az $MIN_PASSWORD karakter)")
+        PasswordField(pw2, { pw2 = it }, "Yeni şifre (tekrar)", isError = mismatch)
+        OutlinedButton(
+            onClick = { onChangePassword(pw); pw = ""; pw2 = "" },
+            enabled = !busy && pw.length >= MIN_PASSWORD && pw == pw2,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Şifreyi Değiştir") }
+    }
 }

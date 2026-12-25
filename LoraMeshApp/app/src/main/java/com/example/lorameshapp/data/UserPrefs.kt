@@ -35,6 +35,11 @@ class UserPrefs(private val context: Context) {
         // Taşındığımı henüz onaylamamış eski kartlar: "id;lat;lon|id;lat;lon"
         val KEY_OWED_CARDS = stringPreferencesKey("owed_prev_cards")
         const val OWED_MAX = 5
+        // Rehber: "adımla bulunabilirim" (varsayılan kapalı) ve en son nereye/hangi adla kaydolduk
+        val KEY_DIR_VISIBLE = androidx.datastore.preferences.core.booleanPreferencesKey("dir_visible")
+        val KEY_DIR_REG_NAME = stringPreferencesKey("dir_reg_name")
+        val KEY_DIR_REG_CARD = stringPreferencesKey("dir_reg_card")
+        val KEY_DIR_REG_AT = androidx.datastore.preferences.core.longPreferencesKey("dir_reg_at")
 
         // Restrict to [A-Za-z0-9 ] only, trim leading/trailing spaces, max 12 chars
         fun sanitizeNickname(input: String): String {
@@ -122,6 +127,31 @@ class UserPrefs(private val context: Context) {
                 "${c.cardId};${c.lat?.toString() ?: ""};${c.lon?.toString() ?: ""}"
             }
             if (text.isEmpty()) prefs.remove(KEY_OWED_CARDS) else prefs[KEY_OWED_CARDS] = text
+        }
+    }
+
+    val dirVisibleFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_DIR_VISIBLE] ?: false }
+
+    data class DirRegistration(val name: String, val cardId: String, val at: Long)
+
+    val dirRegistrationFlow: Flow<DirRegistration?> = context.dataStore.data.map { prefs ->
+        val name = prefs[KEY_DIR_REG_NAME] ?: return@map null
+        DirRegistration(name, prefs[KEY_DIR_REG_CARD] ?: "", prefs[KEY_DIR_REG_AT] ?: 0L)
+    }
+
+    suspend fun saveDirVisible(visible: Boolean) {
+        context.dataStore.edit { it[KEY_DIR_VISIBLE] = visible }
+    }
+
+    suspend fun saveDirRegistration(reg: DirRegistration?) {
+        context.dataStore.edit { prefs ->
+            if (reg == null) {
+                prefs.remove(KEY_DIR_REG_NAME); prefs.remove(KEY_DIR_REG_CARD); prefs.remove(KEY_DIR_REG_AT)
+            } else {
+                prefs[KEY_DIR_REG_NAME] = reg.name
+                prefs[KEY_DIR_REG_CARD] = reg.cardId
+                prefs[KEY_DIR_REG_AT] = reg.at
+            }
         }
     }
 

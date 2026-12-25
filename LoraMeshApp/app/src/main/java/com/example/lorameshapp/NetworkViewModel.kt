@@ -13,6 +13,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.lorameshapp.ble.BleConnectionManager
 import com.example.lorameshapp.ble.BleScanner
 import com.example.lorameshapp.ble.SendEvent
+import com.example.lorameshapp.data.db.IntroEntity
 import com.example.lorameshapp.data.db.MessageEntity
 import com.example.lorameshapp.data.repository.MeshRepository
 import com.example.lorameshapp.model.ConnectionState
@@ -54,9 +55,24 @@ class NetworksViewModel(app: Application) : AndroidViewModel(app) {
         connectionManager.sendMessage(peerCardId, peerUserId, text)
     }
 
-    fun setCardLocation(lat: Double?, lon: Double?) = connectionManager.setCardLocation(lat, lon)
+    // ---- Kart kurulumu (hepsi null = başarılı, aksi halde hata cümlesi) ----
+    val isAdmin: StateFlow<Boolean> = connectionManager.isAdmin
+    suspend fun claimCard(code: String, password: String) = connectionManager.claimCard(code, password)
+    suspend fun adminLogin(password: String) = connectionManager.adminLogin(password)
+    suspend fun changeAdminPassword(password: String) = connectionManager.changeAdminPassword(password)
+    suspend fun setCardLabel(label: String?) = connectionManager.setCardLabel(label)
+    suspend fun setCardLocation(lat: Double?, lon: Double?) = connectionManager.setCardLocation(lat, lon)
+    suspend fun setVirtualRange(meters: Int) = connectionManager.setVirtualRange(meters)
 
-    fun setVirtualRange(meters: Int) = connectionManager.setVirtualRange(meters)
+    // ---- Rehber ----
+    val dirVisible = repository.userPrefs.dirVisibleFlow
+    val dirResults = connectionManager.dirResults
+    val pendingIntros = repository.pendingIntrosFlow
+    fun setDirectoryVisible(v: Boolean) = connectionManager.setDirectoryVisible(v)
+    suspend fun findByName(name: String) = connectionManager.findByName(name)
+    suspend fun sendIntro(userId: String, name: String, text: String) = connectionManager.sendIntro(userId, name, text)
+    suspend fun acceptIntro(intro: IntroEntity, reply: String) = connectionManager.acceptIntro(intro, reply)
+    suspend fun rejectIntro(intro: IntroEntity) = connectionManager.rejectIntro(intro)
 
     fun resendMessage(msg: MessageEntity) {
         connectionManager.resendMessage(msg)

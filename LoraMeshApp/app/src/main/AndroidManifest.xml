@@ -40,6 +40,12 @@
             </intent-filter>
         </activity>
 
+        <!-- QR okutma ekranı (zxing-android-embedded): dikey tutulunca da çalışsın -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="fullSensor"
+            tools:replace="android:screenOrientation" />
+
         <service
             android:name=".service.MeshBleService"
             android:enabled="true"

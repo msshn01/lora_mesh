@@ -3,6 +3,8 @@ package com.example.lorameshapp.screens
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -27,6 +29,9 @@ import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.shortName
 import com.example.lorameshapp.navigation.Routes
 import com.example.lorameshapp.ui.components.BottomBar
+import com.example.lorameshapp.ui.components.QrCode
+import com.example.lorameshapp.util.IdentityCode
+import com.example.lorameshapp.util.SharedIdentity
 import com.example.lorameshapp.util.LocationUtil
 import kotlinx.coroutines.launch
 
@@ -79,13 +84,20 @@ fun MainScreen(
     // Bildirimden gelindiyse o kişinin sohbetini aç
     LaunchedEffect(openChatPeer) {
         if (openChatPeer != null) {
-            navController.navigate(Routes.chatDetail(openChatPeer)) { launchSingleTop = true }
+            // Tanışma isteği bildirimi: sohbet yok, istekler sohbet listesinde görünür
+            if (!openChatPeer.startsWith("intro-")) {
+                navController.navigate(Routes.chatDetail(openChatPeer)) { launchSingleTop = true }
+            }
             onOpenChatConsumed()
         }
     }
 
     val connected = connectionState as? ConnectionState.Connected
     val connectedCardId = connected?.meshId ?: "Yok"
+    // Bağlı değilken kimlik son bağlanılan kartla paylaşılır (mesajlar oraya gelir, kart saklar)
+    val lastCard by networksVm.repository.userPrefs.lastCardFlow.collectAsState(initial = null)
+    val knownCards by networksVm.repository.cardsFlow.collectAsState(initial = emptyList())
+    val dirVisible by networksVm.dirVisible.collectAsState(initial = false)
     // Kartın konumu kimlikte paylaşılır: karşı taraf mesajı bu konuma doğru yönlendirir
     val cardLocStr = LocationUtil.format(connected?.lat, connected?.lon)
     val profileTitle = "${userData.nickname} · ${userData.userId}"
@@ -117,9 +129,18 @@ fun MainScreen(
     }
 
     if (showIdentityDialog) {
-        val identityStr = "${userData.nickname} · Kart: $connectedCardId" +
-            (cardLocStr?.let { " · Konum: $it" } ?: "") +
-            " · Kişi: ${userData.userId}"
+        val shareCard = connected?.meshId ?: lastCard?.cardId
+        val shared = if (shareCard != null && userData.userId != null) {
+            SharedIdentity(
+                name = userData.nickname,
+                cardId = shareCard,
+                userId = userData.userId,
+                lat = if (connected != null) connected.lat else lastCard?.lat,
+                lon = if (connected != null) connected.lon else lastCard?.lon,
+                place = if (connected != null) connected.label else knownCards.firstOrNull { it.cardId == shareCard }?.label
+            )
+        } else null
+        val identityStr = shared?.let { IdentityCode.toText(it) } ?: "Önce bir karta bağlanın"
         var isEditing by remember { mutableStateOf(false) }
         var editNickname by remember { mutableStateOf(userData.nickname ?: "") }
         val sanitizedEdit = com.example.lorameshapp.data.UserPrefs.sanitizeNickname(editNickname)
@@ -133,7 +154,7 @@ fun MainScreen(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(16.dp)) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
                         if (!isEditing) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -179,22 +200,55 @@ fun MainScreen(
                         Text("Bağlı Kart: $connectedCardId", fontFamily = FontFamily.Monospace, fontSize = 14.sp)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Kart Konumu: ${cardLocStr ?: "ayarlanmamış (Ağlar'dan ayarla)"}",
+                            "Kart Konumu: ${cardLocStr ?: "ayarlanmamış (Ağlar → Kart Kur)"}",
                             fontFamily = FontFamily.Monospace, fontSize = 14.sp
                         )
+                        shared?.place?.let {
+                            Spacer(Modifier.height(4.dp))
+                            Text("Kart Yeri: $it", fontSize = 14.sp)
+                        }
+                        if (shared != null && connected == null) {
+                            Text(
+                                "Şu an bağlı değilsiniz: son bağlandığınız kart paylaşılıyor",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        // Rehber: açıksa adın ve kartın ağdaki rehbere yazılır, seni adınla arayan
+                        // biri tanışma isteği yollayabilir. Kartın ve tam yerin sadece kabul edince verilir.
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Adımla bulunabilirim", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                Text(
+                                    "Açıksa adını bilen biri sana tanışma isteği yollayabilir. " +
+                                        "Aramada sadece yaklaşık bölgen (~1 km) görünür.",
+                                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(checked = dirVisible, onCheckedChange = { networksVm.setDirectoryVisible(it) })
+                        }
                         Spacer(Modifier.height(12.dp))
+                        if (shared != null) {
+                            // Karşı taraf "Yeni sohbet → QR Okut" ile bunu okutur
+                            QrCode(
+                                content = IdentityCode.toQr(shared),
+                                modifier = Modifier.align(Alignment.CenterHorizontally)
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
                         Text(identityStr, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = {
+                    TextButton(enabled = shared != null, onClick = {
                         clipboardManager.setText(AnnotatedString(identityStr))
+                        Toast.makeText(context, "Kimlik kopyalandı", Toast.LENGTH_SHORT).show()
                     }) {
                         Text("Kopyala")
                     }
-                    TextButton(onClick = {
+                    TextButton(enabled = shared != null, onClick = {
                         val sendIntent = Intent().apply {
                             action = Intent.ACTION_SEND
                             putExtra(Intent.EXTRA_TEXT, identityStr)

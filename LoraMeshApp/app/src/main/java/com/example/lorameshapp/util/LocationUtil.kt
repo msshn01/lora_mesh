@@ -22,6 +22,18 @@ object LocationUtil {
         return lat to lon
     }
 
+    // İki nokta arası yaklaşık mesafe (metre). Şehir ölçeğinde düz yaklaşım yeterli.
+    fun distanceM(lat1: Double?, lon1: Double?, lat2: Double?, lon2: Double?): Double? {
+        if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) return null
+        val dLat = (lat2 - lat1) * 111_320.0
+        val dLon = (lon2 - lon1) * 111_320.0 * Math.cos(Math.toRadians((lat1 + lat2) / 2))
+        return Math.sqrt(dLat * dLat + dLon * dLon)
+    }
+
+    // "850 m" / "4,2 km"
+    fun formatDistance(m: Double): String =
+        if (m < 1000) "${(m / 50).toInt() * 50} m" else String.format(Locale("tr"), "%.1f km", m / 1000)
+
     fun format(lat: Double?, lon: Double?): String? =
         if (lat == null || lon == null) null
         else String.format(Locale.US, "%.6f,%.6f", lat, lon)

@@ -1,7 +1,24 @@
 package com.example.lorameshapp.screens
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.QrCodeScanner
+import com.example.lorameshapp.util.IdentityCode
+import com.example.lorameshapp.util.DirHit
+import com.example.lorameshapp.util.Directory
+import com.example.lorameshapp.data.UserPrefs
+import com.example.lorameshapp.data.db.IntroEntity
+import androidx.compose.material.icons.filled.Search
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filter
+import com.example.lorameshapp.util.SharedIdentity
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -53,6 +70,8 @@ fun ChatListScreen(
     val contacts by networksVm.repository.contactsFlow.collectAsState(initial = emptyList())
     val cards by networksVm.repository.cardsFlow.collectAsState(initial = emptyList())
     val connectionState by networksVm.connectionState.collectAsState()
+    val intros by networksVm.pendingIntros.collectAsState(initial = emptyList())
+    val scope = rememberCoroutineScope()
 
     var showNewChatDialog by remember { mutableStateOf(false) }
 
@@ -103,6 +122,23 @@ fun ChatListScreen(
                 }
             }
 
+            // Rehberden gelen tanışma istekleri: kabul edilirse kişi eklenir ve ona mesaj gider
+            val myConn = connectionState as? ConnectionState.Connected
+            for (intro in intros) {
+                IntroRequestCard(
+                    intro = intro,
+                    myLat = myConn?.lat, myLon = myConn?.lon,
+                    canAccept = myConn != null,
+                    onAccept = {
+                        scope.launch {
+                            networksVm.acceptIntro(intro, "Merhaba, istegini kabul ettim")
+                            onOpenChat(intro.fromUserId)
+                        }
+                    },
+                    onReject = { scope.launch { networksVm.rejectIntro(intro) } }
+                )
+            }
+
             if (conversations.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Text(
@@ -146,6 +182,41 @@ fun ChatListScreen(
                 onOpenChat(peerUserId)
             }
         )
+    }
+}
+
+@Composable
+private fun IntroRequestCard(
+    intro: IntroEntity,
+    myLat: Double?, myLon: Double?,
+    canAccept: Boolean,
+    onAccept: () -> Unit,
+    onReject: () -> Unit
+) {
+    val dist = LocationUtil.distanceM(myLat, myLon, intro.lat, intro.lon)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text("${intro.name} seninle tanışmak istiyor", fontWeight = FontWeight.Bold)
+            Text(
+                "#${intro.fromUserId.takeLast(4)}" + (dist?.let { " · ~${LocationUtil.formatDistance(it)} uzakta" } ?: ""),
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (intro.text.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text("“${intro.text}”", fontSize = 14.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onAccept, enabled = canAccept) { Text("Kabul Et") }
+                OutlinedButton(onClick = onReject) { Text("Reddet") }
+            }
+            if (!canAccept) {
+                Text("Kabul etmek için bir karta bağlanın", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+            }
+        }
     }
 }
 
@@ -216,6 +287,8 @@ fun NewChatDialog(
     var userIdInput by remember { mutableStateOf("") }
     var nameInput by remember { mutableStateOf("") }
     var locInput by remember { mutableStateOf("") }   // "enlem, boylam" (opsiyonel)
+    var placeInput by remember { mutableStateOf<String?>(null) }   // QR/metindeki kart yer adı
+    var showNameSearch by remember { mutableStateOf(false) }
     val parsedLoc = remember(locInput) { LocationUtil.parseLatLon(locInput) }
     val locInvalid = locInput.isNotBlank() && parsedLoc == null
     val clipboardManager = LocalClipboardManager.current
@@ -223,35 +296,76 @@ fun NewChatDialog(
     val scope = rememberCoroutineScope()
     val connectionState by networksVm.connectionState.collectAsState()
 
+    // QR'dan ya da panodan okunan kimliği alanlara yazar
+    fun fill(id: SharedIdentity) {
+        cardIdInput = id.cardId
+        userIdInput = id.userId
+        id.name?.let { nameInput = it }
+        locInput = LocationUtil.format(id.lat, id.lon) ?: ""
+        placeInput = id.place
+    }
+
+    // Kamera ekranı (izni kütüphane kendisi ister). Okunan metin kimlik değilse uyarır.
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents ?: return@rememberLauncherForActivityResult   // vazgeçildi
+        val id = IdentityCode.parse(contents)
+        if (id != null) {
+            fill(id)
+            Toast.makeText(context, "${id.name ?: id.userId} okundu", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Bu QR bir LoRa Mesh kimliği değil", Toast.LENGTH_LONG).show()
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Yeni Sohbet Başlat") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        val clipText = clipboardManager.getText()?.text ?: ""
-                        val cardRegex = Regex("Kart[:\\s]*([0-9A-Fa-f]{12})", RegexOption.IGNORE_CASE)
-                        val userRegex = Regex("Kişi[:\\s]*([0-9A-Fa-f]{8})", RegexOption.IGNORE_CASE)
-                        val cardMatch = cardRegex.find(clipText)
-                        val userMatch = userRegex.find(clipText)
-
-                        if (cardMatch != null) cardIdInput = cardMatch.groupValues[1].uppercase()
-                        if (userMatch != null) userIdInput = userMatch.groupValues[1].uppercase()
-                        val locMatch = Regex("Konum[:\\s]*(-?[0-9.]+\\s*,\\s*-?[0-9.]+)", RegexOption.IGNORE_CASE).find(clipText)
-                        if (locMatch != null) locInput = locMatch.groupValues[1]
-
-                        val parts = clipText.split("·", "|", "-")
-                        if (parts.isNotEmpty()) {
-                            val potName = parts[0].trim()
-                            if (potName.isNotEmpty() && !potName.contains("Kart", true)) {
-                                nameInput = potName.take(12)
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Pano'dan Yapıştır (Kart · Konum · Kişi)")
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            scanLauncher.launch(
+                                ScanOptions()
+                                    .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                    .setPrompt("Karşı tarafın Kimlik Kartım ekranındaki QR kodu okutun")
+                                    .setBeepEnabled(false)
+                                    .setOrientationLocked(false)
+                            )
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("QR Okut")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val id = IdentityCode.parse(clipboardManager.getText()?.text ?: "")
+                            if (id != null) fill(id)
+                            else Toast.makeText(context, "Panoda kimlik bulunamadı", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Yapıştır")
+                    }
+                }
+                Text(
+                    "QR okutulamıyorsa karşı taraf kimliğini kopyalayıp size göndersin, buraya yapıştırın.",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(onClick = { showNameSearch = true }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Search, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Kimliği yok mu? Adla ara")
+                }
+                placeInput?.let {
+                    Text("Kartın yeri: $it", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
 
                 OutlinedTextField(
@@ -315,6 +429,7 @@ fun NewChatDialog(
 
                             // Konum girilmediyse o kartın bildiğimiz konumu kullanılır (varsa)
                             val knownCard = networksVm.repository.getCardById(cleanCard)
+                            placeInput?.let { networksVm.repository.setCardLabel(cleanCard, it) }
                             networksVm.repository.saveContact(
                                 ContactEntity(
                                     userId = cleanUser,
@@ -338,6 +453,165 @@ fun NewChatDialog(
             TextButton(onClick = onDismiss) { Text("İptal") }
         }
     )
+
+    if (showNameSearch) {
+        NameSearchDialog(networksVm = networksVm, onDismiss = { showNameSearch = false })
+    }
+}
+
+// Rehberde adla arama. Sonuçta kişinin kartı ve tam yeri yok (sadece ~1 km'lik bölge):
+// kişiye ancak tanışma isteği yollanır; kabul ederse ondan mesaj gelir ve sohbet açılır.
+@Composable
+private fun NameSearchDialog(networksVm: NetworksViewModel, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val connectionState by networksVm.connectionState.collectAsState()
+    val conn = connectionState as? ConnectionState.Connected
+    val userData by networksVm.repository.userDataFlow.collectAsState(initial = null)
+    val myId = userData?.userId
+
+    var query by remember { mutableStateOf("") }
+    var searchSeq by remember { mutableIntStateOf(0) }
+    var searchedName by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val hits = remember { mutableStateMapOf<String, DirHit>() }
+    var requestFor by remember { mutableStateOf<DirHit?>(null) }
+    val sent = remember { mutableStateListOf<String>() }
+
+    // Arama: önce sonuçları dinlemeye başla, sonra soruyu yolla. İki rehber noktasından
+    // iki cevap gelebilir; kişi bazında birleştirilir. 45 sn sonra beklemeyi bırak.
+    LaunchedEffect(searchSeq) {
+        if (searchSeq == 0) return@LaunchedEffect
+        val q = Directory.norm(UserPrefs.sanitizeNickname(query))
+        searchedName = q
+        hits.clear()
+        error = null
+        searching = true
+        coroutineScope {
+            val job = launch {
+                networksVm.dirResults.filter { it.first == q }.collect { (_, list) ->
+                    for (h in list) {
+                        if (h.userId == myId) continue
+                        val old = hits[h.userId]
+                        if (old == null || h.ageHours < old.ageHours) hits[h.userId] = h
+                    }
+                }
+            }
+            val e = networksVm.findByName(query)
+            if (e != null) error = e else delay(45_000)
+            job.cancel()
+        }
+        searching = false
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Adla Ara") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Sadece \"Adımla bulunabilirim\" seçeneğini açmış kişiler bulunur. Aynı adı kullanan " +
+                        "birden çok kişi çıkabilir: yaklaşık uzaklığa bakıp istek yollayın, doğru kişi kabul eder.",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it.take(12) },
+                        label = { Text("Takma ad") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = { searchSeq++ },
+                        enabled = conn != null && !searching && Directory.norm(UserPrefs.sanitizeNickname(query)).isNotEmpty()
+                    ) { Text("Ara") }
+                }
+                if (conn == null) Text("Aramak için bir karta bağlanın", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                if (searching) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text(
+                        "Rehber kartlarına soruluyor… (uzak kartlarda 30-40 sn sürebilir)",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+                if (!searching && searchSeq > 0 && error == null && hits.isEmpty()) {
+                    Text("'$searchedName' adıyla kimse bulunamadı.", fontSize = 13.sp)
+                }
+                for (h in hits.values.sortedBy { it.ageHours }) {
+                    val dist = LocationUtil.distanceM(conn?.lat, conn?.lon, h.lat, h.lon)
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("$searchedName · #${h.userId.takeLast(4)}", fontWeight = FontWeight.Bold)
+                                Text(
+                                    listOfNotNull(
+                                        dist?.let { "~${LocationUtil.formatDistance(it)} uzakta" },
+                                        if (h.ageHours < 1) "az önce kaydoldu" else "${h.ageHours} sa önce kaydoldu"
+                                    ).joinToString(" · "),
+                                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (h.userId in sent) {
+                                Text("İstek gitti", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                            } else {
+                                TextButton(onClick = { requestFor = h }) { Text("İstek Yolla") }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Kapat") } }
+    )
+
+    requestFor?.let { target ->
+        var msg by remember(target) { mutableStateOf("Merhaba, ben ${userData?.nickname ?: ""}".trim()) }
+        var busy by remember(target) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) requestFor = null },
+            title = { Text("Tanışma isteği") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "$searchedName #${target.userId.takeLast(4)} kişisine gider. Kabul ederse kartını " +
+                            "öğrenirsiniz ve ondan gelen mesajla sohbet açılır.",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = msg,
+                        onValueChange = { msg = it.take(47) },
+                        label = { Text("Kısa mesaj (kim olduğunuzu yazın)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(enabled = !busy, onClick = {
+                    busy = true
+                    scope.launch {
+                        val e = networksVm.sendIntro(target.userId, searchedName, msg)
+                        busy = false
+                        if (e == null) {
+                            sent.add(target.userId)
+                            requestFor = null
+                            Toast.makeText(context, "İstek yollandı. Kabul ederse mesajı Sohbetler'de görünür.", Toast.LENGTH_LONG).show()
+                        } else {
+                            Toast.makeText(context, e, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }) { Text("Yolla") }
+            },
+            dismissButton = { TextButton(onClick = { requestFor = null }, enabled = !busy) { Text("İptal") } }
+        )
+    }
 }
 
 @Composable

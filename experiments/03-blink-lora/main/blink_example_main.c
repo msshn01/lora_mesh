@@ -1,4 +1,4 @@
-/* LoRa Mesh – konumlu (coğrafi) yönlendirme + taşınan kişiler (10-geo-mesh-olcek)
+/* LoRa Mesh – konumlu (coğrafi) yönlendirme + taşınan kişiler + rehber + kart kurulumu (11)
 
    Üç karta da AYNI kod yüklenir. Her kart bir "merkez": en fazla MAX_PHONES telefon
    aynı anda Bluetooth ile bağlanabilir.
@@ -104,6 +104,7 @@
 // BLE (NimBLE) ve kalıcı bellek
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "psa/crypto.h"                     // SHA-256 (yönetici şifresi)
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -165,6 +166,29 @@ static const char *TAG = "mesh";
 #define HOP_TIME_MS         1500         // bir atlamanın ortalama süresi (bekleme + yayın + kanal)
 #define E2E_BASE_MS         6000
 #define E2E_MAX_MS          180000
+
+// ---- Kart kurulumu (yönetici) ----
+// Konum, menzil ve yer adı sadece yönetici girişi yapmış telefonla değiştirilebilir.
+#define ADMIN_MAX_FAILS     5            // bu kadar yanlış denemeden sonra kilitlen
+#define ADMIN_LOCK_US       (5LL * 60 * 1000000)   // kilit süresi: 5 dakika
+#define RESET_BUTTON_GPIO   0            // BOOT düğmesi: 5 sn basılı tutunca şifre sıfırlanır
+#define RESET_HOLD_US       (5LL * 1000000)
+#define LABEL_MAX           24           // kartın yer adı ("Sanayi Camii onu")
+
+// ---- Coğrafi rehber (ad -> kişinin kartı) ----
+// Ad, şehir sınırları içinde sabit bir noktaya çevrilir (özet / hash). Kayıt ve arama o noktaya
+// coğrafi yoldan gider; noktaya en yakın kart rehber görevi görür. BÜTÜN KARTLARDA AYNI OLMALI.
+// Malatya şehir merkezini kapsayan dikdörtgen (mikro-derece):
+#define DIR_LAT_MIN         38300000
+#define DIR_LAT_MAX         38420000
+#define DIR_LON_MIN         38200000
+#define DIR_LON_MAX         38420000
+#define DIR_REPLICAS        2            // her kayıt iki farklı noktaya yazılır (rehber kartı kapanırsa)
+#define DIR_SIZE            64           // bir kartın tutabildiği rehber kaydı
+#define DIR_TTL_US          (7LL * 24 * 3600 * 1000000)   // kayıt 7 gün geçerli
+#define DIR_MAX_RESULTS     3            // bir sonuç paketine sığan kişi sayısı
+#define DIR_COARSE_UDEG     10000        // aramada konum 0,01°'ye (~1 km) yuvarlanır: tam yer verilmez
+#define DIR_HOP_RETRIES     1            // nokta paketinde sonraki kart duyulmazsa "rehber benim"
 
 // ---- Görev döngüsü (duty cycle) ----
 // 433 MHz kısa menzilli cihaz bandında genelde %10 (ETSI EN 300 220). Türkiye'deki kesin
@@ -246,6 +270,11 @@ static spi_device_handle_t s_lora_spi;
 #define MSG_TYPE_MOVED     4             // "bu kişi artık bana bağlı" (yeni kart -> eski kart)
 #define MSG_TYPE_MOVED_ACK 5             // eski kart: "tamam, kaydettim" (eski kart -> yeni kart)
 #define MSG_TYPE_HOPACK    6             // kısa atlama onayı: "paketini aldım" (aktarılmaz)
+// Rehber paketleri. "Nokta paketi": dest_id hepsi 0, dest_lat/lon = adın rehber noktası.
+#define MSG_TYPE_DIR_REG    7            // rehbere kayıt (text[0]='A') ya da silme ('D')
+#define MSG_TYPE_DIR_QUERY  8            // rehberde ad arama
+#define MSG_TYPE_DIR_RESULT 9            // arama sonucu (rehber kartı -> arayan kart), text ikili
+#define MSG_TYPE_INTRO      10           // tanışma isteği (arayan -> rehber noktası -> kişinin kartı)
 
 #define FLAG_FLOOD         0x01          // taşkın: herkes aktarır (konum yok ya da yedek deneme)
 #define FLAG_FORWARDED     0x02          // eski kart, taşınan kişi için yeni karta yönlendirdi
@@ -280,8 +309,18 @@ typedef struct __attribute__((packed)) {
 
 static int packet_wire_len(const mesh_packet_t *p)
 {
+    if (p->type == MSG_TYPE_DIR_RESULT) {
+        return (int)sizeof(mesh_packet_t);      // ikili sonuç listesi: içinde 0 baytı olabilir
+    }
     return (int)offsetof(mesh_packet_t, text) + (int)strnlen(p->text, sizeof(p->text) - 1) + 1;
 }
+
+// Arama sonucundaki bir kişi (text alanına en fazla 3 tane sığar: 1 + 3 × 14 = 43 bayt)
+typedef struct __attribute__((packed)) {
+    uint32_t user;
+    int32_t  lat, lon;               // ~1 km'ye yuvarlanmış konum (tam yer verilmez)
+    uint16_t age_h;                  // kaç saat önce kaydoldu
+} dir_hit_t;
 
 // Kısa atlama onayı: 26 bayt (SF8'de ~123 ms). Tam paket 71+ bayt (~236 ms) olurdu.
 // Gönderim sırasında mesh_packet_t içinde taşınır: source_id/msg_id/leg = onaylanan paket,
@@ -307,12 +346,29 @@ static int32_t  s_my_lat = LOC_UNKNOWN;   // bu kartın konumu (NVS'ten, SETLOC 
 static int32_t  s_my_lon = LOC_UNKNOWN;
 static uint32_t s_range_m = 0;       // sanal menzil (metre), 0 = kapalı
 
+// ---- Kart kurulumu ----
+// Şifrenin kendisi değil, özeti saklanır: pw_hash = SHA-256(tuz || şifre).
+// Giriş: kart her seferinde yeni bir rastgele sayı (nonce) verir, telefon
+// SHA-256(nonce || pw_hash) yollar. Şifre Bluetooth'tan hiç düz yazı olarak gitmez,
+// yakalanan bir cevap bir daha kullanılamaz.
+static bool     s_claimed = false;   // kurulum yapıldı mı (şifre var mı)
+static uint8_t  s_pw_salt[16];
+static uint8_t  s_pw_hash[32];
+static uint32_t s_setup_code = 0;    // kurulmamış kartın ekranındaki 6 haneli kod (her açılışta yeni)
+static int      s_admin_fails = 0;
+static int64_t  s_admin_lock_until_us = 0;
+static char     s_label[LABEL_MAX + 1] = "";   // kartın yer adı
+
 // ---- Bu karta bağlı telefonlar (kişiler) ----
 typedef struct {
     bool     used;                   // bu yer dolu mu
     uint16_t conn;                   // BLE bağlantı numarası
     bool     notify;                 // telefon bildirimleri açtı mı (açmadıysa ona yazamayız)
     bool     hello;                  // HELLO ile kendini tanıttı mı
+    bool     admin;                  // yönetici girişi yaptı mı (bağlantı kopunca biter)
+    bool     nonce_valid;
+    uint8_t  nonce[16];              // son CHAL'da verilen tek kullanımlık sayı
+    int64_t  last_dir_us;            // son rehber araması (sık aramayı sınırlamak için)
     uint32_t user;                   // kullanıcı kimliği (4 bayt)
     char     name[NICK_MAX + 1];     // takma ad
     char     line[160];              // telefondan gelen satırı biriktirme tamponu
@@ -520,6 +576,14 @@ static void settings_load(void)
     if (nvs_get_u32(h, "range", &range) == ESP_OK) {
         s_range_m = range;
     }
+    size_t n1 = sizeof(s_pw_salt), n2 = sizeof(s_pw_hash), n3 = sizeof(s_label);
+    if (nvs_get_blob(h, "pw_salt", s_pw_salt, &n1) == ESP_OK && n1 == sizeof(s_pw_salt) &&
+        nvs_get_blob(h, "pw_hash", s_pw_hash, &n2) == ESP_OK && n2 == sizeof(s_pw_hash)) {
+        s_claimed = true;
+    }
+    if (nvs_get_str(h, "label", s_label, &n3) != ESP_OK) {
+        s_label[0] = '\0';
+    }
     nvs_close(h);
 }
 
@@ -533,6 +597,14 @@ static void settings_save(void)
     nvs_set_i32(h, "lat", s_my_lat);
     nvs_set_i32(h, "lon", s_my_lon);
     nvs_set_u32(h, "range", s_range_m);
+    nvs_set_str(h, "label", s_label);
+    if (s_claimed) {
+        nvs_set_blob(h, "pw_salt", s_pw_salt, sizeof(s_pw_salt));
+        nvs_set_blob(h, "pw_hash", s_pw_hash, sizeof(s_pw_hash));
+    } else {
+        nvs_erase_key(h, "pw_salt");                // sıfırlandı: şifre yok
+        nvs_erase_key(h, "pw_hash");
+    }
     nvs_commit(h);
     nvs_close(h);
 }
@@ -886,6 +958,10 @@ static const char *type_name(uint8_t type)
     if (type == MSG_TYPE_MOVED)  return "TASINDI";
     if (type == MSG_TYPE_MOVED_ACK) return "TASINMA-ONAY";
     if (type == MSG_TYPE_HOPACK) return "ATLAMA-ONAY";
+    if (type == MSG_TYPE_DIR_REG) return "REHBER-KAYIT";
+    if (type == MSG_TYPE_DIR_QUERY) return "REHBER-ARAMA";
+    if (type == MSG_TYPE_DIR_RESULT) return "REHBER-SONUC";
+    if (type == MSG_TYPE_INTRO) return "TANISMA";
     return "MESAJ";
 }
 
@@ -915,6 +991,13 @@ static void hop_info(const mesh_packet_t *p, char *out, int out_size)
 static bool is_geo(const mesh_packet_t *p)
 {
     return !(p->flags & FLAG_FLOOD) && loc_known(p->dest_lat, p->dest_lon);
+}
+
+// Rehber noktasına giden paket mi? (hedef kart yok, hedef bir konum)
+static bool is_point_packet(const mesh_packet_t *p)
+{
+    return id_is_zero(p->dest_id) &&
+           (p->type == MSG_TYPE_DIR_REG || p->type == MSG_TYPE_DIR_QUERY || p->type == MSG_TYPE_INTRO);
 }
 
 static int duty_percent_left(void);
@@ -988,7 +1071,8 @@ static void hopwait_add(const mesh_packet_t *p)
     w->used = true;
     w->p = *p;
     w->p.flags &= ~FLAG_RETX;
-    if (fresh) w->retries_left = HOP_RETRIES;
+    // Nokta paketinde "sonraki kart yok" = rehber kartı benim: o yüzden daha az tekrar
+    if (fresh) w->retries_left = is_point_packet(p) ? DIR_HOP_RETRIES : HOP_RETRIES;
     w->deadline_us = esp_timer_get_time() + (HOP_ACK_WAIT_MS + esp_random() % 200) * 1000LL;
 }
 
@@ -1226,7 +1310,16 @@ static void show_home(void)
     }
     // Hak = görev döngüsünden kalan yayın hakkı (yüzde)
     snprintf(l4, sizeof(l4), "Tel:%d Sak:%d Hak:%d%%", phone_count(), inbox_count(), duty_percent_left());
-    display_show("DUGUM - dinliyor", s_full_id, l3, l4);
+    char l1[32];
+    if (!s_claimed) {
+        // Kurulmamış kart: kurulum kodunu göster. Kartı kurmak için yanında olmak gerekir.
+        snprintf(l1, sizeof(l1), "KURULUM KODU %06" PRIu32, s_setup_code);
+    } else if (s_label[0] != '\0') {
+        snprintf(l1, sizeof(l1), "%.21s", s_label);
+    } else {
+        snprintf(l1, sizeof(l1), "DUGUM - dinliyor");
+    }
+    display_show(l1, s_full_id, l3, l4);
 }
 
 // =====================================================================
@@ -1636,6 +1729,37 @@ static bool send_status_line(const phone_t *ph, uint8_t kind, const mesh_packet_
     return ble_send_to(ph, line);
 }
 
+// INTRO <kimden> <kart> <enlem> <boylam> <ad>|<metin>   (tanışma isteği)
+static bool send_intro_line(const phone_t *ph, const mesh_packet_t *p)
+{
+    char card12[16], lat[16], lon[16], line[160];
+    id_hex12(p->source_id, card12, sizeof(card12));
+    udeg_to_str(p->src_lat, lat, sizeof(lat));
+    udeg_to_str(p->src_lon, lon, sizeof(lon));
+    snprintf(line, sizeof(line), "INTRO %08" PRIX32 " %s %s %s %s|%s\n",
+             p->src_user, card12, lat, lon, p->name, p->text);
+    return ble_send_to(ph, line);
+}
+
+// DIRRES <sayı> [<kişi> <enlem> <boylam> <saat>]... <aranan ad>
+// Konum ~1 km'ye yuvarlanmış: kişinin tam yeri ve kartı aramada verilmez.
+static bool send_dirres_line(const phone_t *ph, const mesh_packet_t *p)
+{
+    int n = (uint8_t)p->text[0];
+    if (n > DIR_MAX_RESULTS) n = DIR_MAX_RESULTS;
+    char line[200], lat[16], lon[16];
+    int len = snprintf(line, sizeof(line), "DIRRES %d", n);
+    for (int i = 0; i < n; i++) {
+        dir_hit_t h;
+        memcpy(&h, p->text + 1 + i * sizeof(dir_hit_t), sizeof(h));
+        udeg_to_str(h.lat, lat, sizeof(lat));
+        udeg_to_str(h.lon, lon, sizeof(lon));
+        len += snprintf(line + len, sizeof(line) - len, " %08" PRIX32 " %s %s %u", h.user, lat, lon, h.age_h);
+    }
+    snprintf(line + len, sizeof(line) - len, " %s\n", p->name);
+    return ble_send_to(ph, line);
+}
+
 // =====================================================================
 // PAKETİ YÖNLENDİRME
 // =====================================================================
@@ -1822,6 +1946,33 @@ static void deliver_local(const mesh_packet_t *p)
         return;
     }
 
+    if (p->type == MSG_TYPE_DIR_RESULT) {
+        // Arama sonucu: arayan kişi hâlâ bağlıysa ona yaz (bağlı değilse uygulama yeniden arar)
+        if (ph != NULL) send_dirres_line(ph, p);
+        ESP_LOGI(TAG, "  -> rehber sonucu: '%s' icin %d kisi", p->name, (uint8_t)p->text[0]);
+        return;
+    }
+
+    if (p->type == MSG_TYPE_INTRO) {
+        // İki rehber noktasından iki kopya gelebilir: bir kez ver
+        if (delivered_find(p) != NULL) {
+            ESP_LOGI(TAG, "  -> tanisma istegi #%04X zaten verildi", p->msg_id);
+            return;
+        }
+        delivered_set(p, MSG_TYPE_INTRO, "");
+        char l2[40];
+        snprintf(l2, sizeof(l2), "%.12s > %08" PRIX32, p->name, p->dest_user);
+        if (ph != NULL && send_intro_line(ph, p)) {
+            display_show("TANISMA ISTEGI", l2, "telefona iletildi", "");
+        } else if (b != NULL) {
+            forward_to_binding(p, b);
+        } else {
+            inbox_put(p->dest_user, MSG_TYPE_INTRO, p);
+            display_show("TANISMA ISTEGI", l2, "kisi bagli degil", "baglaninca iletilecek");
+        }
+        return;
+    }
+
     if (p->type == MSG_TYPE_MOVED_ACK) {
         // Eski kart taşınmayı kaydetti. Telefon artık o karta haber vermeyi bırakabilir.
         pending_done(p->msg_id, p->dest_user);
@@ -1873,6 +2024,8 @@ static int inbox_flush(phone_t *ph)
         bool ok;
         if (e->kind == MSG_TYPE_MESSAGE) {
             ok = hand_message_to_phone(ph, &e->p);  // iletir ve gönderene ACK yollar
+        } else if (e->kind == MSG_TYPE_INTRO) {
+            ok = send_intro_line(ph, &e->p);
         } else {
             ok = send_status_line(ph, e->kind, &e->p);
         }
@@ -1883,6 +2036,463 @@ static int inbox_flush(phone_t *ph)
         delivered++;
     }
     return delivered;
+}
+
+// =====================================================================
+// KART KURULUMU: yönetici şifresi ve yer adı
+// =====================================================================
+//
+// Neden? Konum yanlış girilirse kartın paketleri yanlış yöne yönlendirilir; bunu herkes
+// değiştirebilmemeli. Akış:
+//   - Kurulmamış kart ekranında 6 haneli KURULUM KODU gösterir (her açılışta yeni).
+//     Kodu ancak kartın yanındaki kişi görür: uzaktan biri kartı "sahiplenemez".
+//   - Kuran kişi kodu ve yeni şifreyi girer (CLAIM). Kart şifrenin özetini NVS'e yazar.
+//   - Sonra her yönetici girişi CHAL/ADMIN ile: kart rastgele bir sayı verir, telefon
+//     SHA-256(sayı || şifre özeti) yollar. Şifre havadan gitmez, cevap tekrar kullanılamaz.
+//   - 5 yanlış denemede 5 dakika kilit. Şifre unutulursa BOOT düğmesi 5 sn basılı tutulur.
+
+static void bytes_to_hex(const uint8_t *in, int n, char *out)
+{
+    for (int i = 0; i < n; i++) sprintf(out + 2 * i, "%02X", in[i]);
+    out[2 * n] = '\0';
+}
+
+// Tam 2n hex karakter okur (ardından boşluk ya da satır sonu gelmeli)
+static bool hex_to_bytes(const char *s, uint8_t *out, int n)
+{
+    for (int i = 0; i < 2 * n; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    if (s[2 * n] != '\0' && s[2 * n] != ' ') return false;
+    for (int i = 0; i < n; i++) {
+        char b[3] = { s[2 * i], s[2 * i + 1], 0 };
+        out[i] = (uint8_t)strtoul(b, NULL, 16);
+    }
+    return true;
+}
+
+static void sha256_two(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen, uint8_t out[32])
+{
+    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+    size_t olen = 0;
+    psa_hash_setup(&op, PSA_ALG_SHA_256);
+    psa_hash_update(&op, a, alen);
+    psa_hash_update(&op, b, blen);
+    psa_hash_finish(&op, out, 32, &olen);
+}
+
+// Zamanlama saldırısına karşı: her baytı karşılaştır, erken çıkma
+static bool ct_equal(const uint8_t *a, const uint8_t *b, int n)
+{
+    uint8_t d = 0;
+    for (int i = 0; i < n; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
+// Kurulmamış kart için yeni kurulum kodu ve tuz
+static void new_setup_code(void)
+{
+    s_setup_code = esp_random() % 1000000;
+    esp_fill_random(s_pw_salt, sizeof(s_pw_salt));
+}
+
+static bool admin_locked(phone_t *ph)
+{
+    int64_t now = esp_timer_get_time();
+    if (now < s_admin_lock_until_us) {
+        char reply[48];
+        snprintf(reply, sizeof(reply), "ERR kilitli %lld sn\n", (long long)((s_admin_lock_until_us - now) / 1000000));
+        ble_send_to(ph, reply);
+        return true;
+    }
+    return false;
+}
+
+static void admin_fail(void)
+{
+    if (++s_admin_fails >= ADMIN_MAX_FAILS) {
+        s_admin_fails = 0;
+        s_admin_lock_until_us = esp_timer_get_time() + ADMIN_LOCK_US;
+        ESP_LOGW(TAG, "Cok fazla yanlis sifre: yonetici girisi 5 dk kilitlendi");
+        display_show("YONETICI KILIDI", "cok fazla yanlis", "deneme: 5 dk", "bekleyin");
+    }
+}
+
+// Kart ayarı değiştiren komutlar için: kurulu değilse ya da giriş yoksa reddet
+static bool require_admin(phone_t *ph)
+{
+    if (!s_claimed) {
+        ble_send_to(ph, "ERR once kart kurulumu\n");
+        return false;
+    }
+    if (!ph->admin) {
+        ble_send_to(ph, "ERR yetki yok\n");
+        return false;
+    }
+    return true;
+}
+
+// Yer adı: harf, rakam, boşluk ve . , - / (komut satırını bozmasın)
+static void clean_label(const char *in, char *out, int out_size)
+{
+    int j = 0;
+    for (int i = 0; in[i] != '\0' && j < out_size - 1 && j < LABEL_MAX; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (isalnum(c) || c == ' ' || c == '.' || c == ',' || c == '-' || c == '/') out[j++] = (char)c;
+    }
+    while (j > 0 && out[j - 1] == ' ') j--;
+    out[j] = '\0';
+}
+
+// BOOT düğmesi 5 sn basılı: şifre silinir, kart "kurulmamış" olur (fiziksel erişim gerekir)
+static void reset_button_service(void)
+{
+    static int64_t pressed_since = 0;               // 0 = basılı değil, -1 = sıfırlandı, bırakılmasını bekle
+    int64_t now = esp_timer_get_time();
+    if (gpio_get_level(RESET_BUTTON_GPIO) != 0) {
+        pressed_since = 0;
+        return;
+    }
+    if (pressed_since == 0) {
+        pressed_since = now;
+    } else if (pressed_since > 0 && now - pressed_since >= RESET_HOLD_US) {
+        pressed_since = -1;
+        s_claimed = false;
+        s_admin_fails = 0;
+        s_admin_lock_until_us = 0;
+        new_setup_code();
+        settings_save();
+        for (int i = 0; i < MAX_PHONES; i++) s_phones[i].admin = false;
+        ESP_LOGW(TAG, "BOOT dugmesi: yonetici sifresi sifirlandi");
+        display_show("SIFRE SIFIRLANDI", "kart yeniden", "kurulabilir", "");
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        show_home();
+    }
+}
+
+// =====================================================================
+// COĞRAFİ REHBER (ad -> kişinin kartı)
+// =====================================================================
+//
+// Hiçbir kart bütün kişileri tutmaz. Ad bir özetle (hash) şehirde sabit bir noktaya
+// çevrilir; o ada ait kayıtları o noktaya EN YAKIN kart tutar. Kayıt da arama da
+// o noktaya mevcut coğrafi yönlendirmeyle gider: yeni bir yayılma yöntemi yok.
+//
+// Rehber kartı nasıl belli olur? Nokta paketini yayan kart, ondan sonra hedefe daha yakın
+// bir kartın aktardığını duymazsa (örtük onay gelmezse) noktaya en yakın kart odur:
+// paketi kendisi işler.
+
+typedef struct {
+    bool     used;
+    char     name[NICK_MAX + 1];     // küçük harfe çevrilmiş ad
+    uint32_t user;
+    uint8_t  card[ID_LEN];           // kişinin kartı
+    int32_t  lat, lon;               // kartının konumu
+    int64_t  updated_us;
+} dir_entry_t;
+static dir_entry_t s_dir[DIR_SIZE];
+static bool    s_dir_dirty = false;
+static int64_t s_dir_saved_us = 0;
+
+// NVS'e yazılan biçim: yaş (sn) saklanır, açılışta saate çevrilir
+typedef struct __attribute__((packed)) {
+    char     name[NICK_MAX + 1];
+    uint32_t user;
+    uint8_t  card[ID_LEN];
+    int32_t  lat, lon;
+    uint32_t age_s;
+} dir_saved_t;
+
+// "  Ayse  Kaya " -> "ayse kaya": büyük/küçük harf ve fazla boşluk aramayı bozmasın
+static void dir_norm(const char *in, char *out, int out_size)
+{
+    int j = 0;
+    bool space = false;
+    for (int i = 0; in[i] != '\0' && j < out_size - 1 && j < NICK_MAX; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (isalnum(c)) {
+            if (space && j > 0) out[j++] = ' ';
+            if (j < out_size - 1) out[j++] = (char)tolower(c);
+            space = false;
+        } else if (c == ' ') {
+            space = true;
+        }
+    }
+    out[j] = '\0';
+}
+
+static uint32_t fnv1a(const char *s, uint32_t seed)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (uint8_t)*s;
+        h *= 16777619u;
+    }
+    // Tohum özetten SONRA eklenir ve iki tur karıştırılır (murmur3 fmix). Tohum başta
+    // verilince iki yedek noktanın enlemleri birbirine yakın çıkabiliyordu.
+    h += seed * 0x9E3779B9u;
+    for (int r = 0; r < 2; r++) {
+        h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+    }
+    return h;
+}
+
+// Adın rehber noktası (replica 0 ve 1 iki ayrı nokta)
+static void dir_point(const char *norm, int replica, int32_t *lat, int32_t *lon)
+{
+    uint32_t a = fnv1a(norm, 1u + 2u * (uint32_t)replica);
+    uint32_t b = fnv1a(norm, 2u + 2u * (uint32_t)replica);
+    *lat = DIR_LAT_MIN + (int32_t)(a % (uint32_t)(DIR_LAT_MAX - DIR_LAT_MIN));
+    *lon = DIR_LON_MIN + (int32_t)(b % (uint32_t)(DIR_LON_MAX - DIR_LON_MIN));
+}
+
+static void dir_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("mesh", NVS_READONLY, &h) != ESP_OK) return;
+    static dir_saved_t saved[DIR_SIZE];
+    size_t len = sizeof(saved);
+    if (nvs_get_blob(h, "dir", saved, &len) == ESP_OK) {
+        int n = (int)(len / sizeof(dir_saved_t));
+        int64_t now = esp_timer_get_time();
+        for (int i = 0; i < n && i < DIR_SIZE; i++) {
+            dir_entry_t *e = &s_dir[i];
+            e->used = true;
+            memcpy(e->name, saved[i].name, sizeof(e->name));
+            e->name[NICK_MAX] = '\0';
+            e->user = saved[i].user;
+            id_copy(e->card, saved[i].card);
+            e->lat = saved[i].lat;
+            e->lon = saved[i].lon;
+            e->updated_us = now - (int64_t)saved[i].age_s * 1000000;
+        }
+        ESP_LOGI(TAG, "Rehber: %d kayit yuklendi", n);
+    }
+    nvs_close(h);
+}
+
+// Kayıt değiştiyse en fazla 10 sn'de bir NVS'e yaz (flash yıpranmasın)
+static void dir_save_service(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (!s_dir_dirty || now - s_dir_saved_us < 10 * 1000000LL) return;
+    static dir_saved_t saved[DIR_SIZE];
+    int n = 0;
+    for (int i = 0; i < DIR_SIZE; i++) {
+        dir_entry_t *e = &s_dir[i];
+        if (!e->used || now - e->updated_us > DIR_TTL_US) continue;
+        memcpy(saved[n].name, e->name, sizeof(saved[n].name));
+        saved[n].user = e->user;
+        id_copy(saved[n].card, e->card);
+        saved[n].lat = e->lat;
+        saved[n].lon = e->lon;
+        saved[n].age_s = (uint32_t)((now - e->updated_us) / 1000000);
+        n++;
+    }
+    nvs_handle_t h;
+    if (nvs_open("mesh", NVS_READWRITE, &h) == ESP_OK) {
+        if (n > 0) nvs_set_blob(h, "dir", saved, n * sizeof(dir_saved_t));
+        else nvs_erase_key(h, "dir");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    s_dir_dirty = false;
+    s_dir_saved_us = now;
+}
+
+static int dir_count(void)
+{
+    int n = 0;
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < DIR_SIZE; i++) {
+        if (s_dir[i].used && now - s_dir[i].updated_us <= DIR_TTL_US) n++;
+    }
+    return n;
+}
+
+static void dir_put(const char *norm, uint32_t user, const uint8_t *card, int32_t lat, int32_t lon)
+{
+    int slot = -1, oldest = 0;
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < DIR_SIZE; i++) {
+        dir_entry_t *e = &s_dir[i];
+        if (e->used && e->user == user && strcmp(e->name, norm) == 0) { slot = i; break; }
+        if ((!e->used || now - e->updated_us > DIR_TTL_US) && slot < 0) slot = i;
+        if (s_dir[i].updated_us < s_dir[oldest].updated_us) oldest = i;
+    }
+    if (slot < 0) slot = oldest;                    // dolu: en eski kaydın üstüne yaz
+    dir_entry_t *e = &s_dir[slot];
+    e->used = true;
+    snprintf(e->name, sizeof(e->name), "%s", norm);
+    e->user = user;
+    id_copy(e->card, card);
+    e->lat = lat;
+    e->lon = lon;
+    e->updated_us = now;
+    s_dir_dirty = true;
+}
+
+static void dir_del(const char *norm, uint32_t user)
+{
+    for (int i = 0; i < DIR_SIZE; i++) {
+        if (s_dir[i].used && s_dir[i].user == user && strcmp(s_dir[i].name, norm) == 0) {
+            s_dir[i].used = false;
+            s_dir_dirty = true;
+        }
+    }
+}
+
+// Kişinin en güncel kaydı (ad ne olursa olsun): tanışma isteğini iletmek için
+static dir_entry_t *dir_find_user(uint32_t user)
+{
+    dir_entry_t *best = NULL;
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < DIR_SIZE; i++) {
+        dir_entry_t *e = &s_dir[i];
+        if (e->used && e->user == user && now - e->updated_us <= DIR_TTL_US &&
+            (best == NULL || e->updated_us > best->updated_us)) {
+            best = e;
+        }
+    }
+    return best;
+}
+
+static int32_t coarse_udeg(int32_t v)
+{
+    if (v == LOC_UNKNOWN) return v;
+    return (int32_t)(llround((double)v / DIR_COARSE_UDEG) * DIR_COARSE_UDEG);
+}
+
+static int txq_free_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < TXQ_SIZE; i++) {
+        if (!s_txq[i].used) n++;
+    }
+    return n;
+}
+
+// Bu karttan rehber noktasına paket yollar (her nokta için bir kopya, aynı numara, bacak = nokta)
+static void dir_send(uint8_t type, const char *point_name, uint32_t src_user, uint32_t dest_user,
+                     const char *name_field, const char *text)
+{
+    uint16_t id = s_next_msg_id++;
+    for (int r = 0; r < DIR_REPLICAS; r++) {
+        mesh_packet_t p = {0};
+        p.type      = type;
+        p.msg_id    = id;
+        p.leg       = (uint8_t)r;
+        id_copy(p.source_id, s_my_id);              // dest_id hepsi 0: "nokta paketi"
+        p.src_user  = src_user;
+        p.dest_user = dest_user;
+        p.src_lat   = s_my_lat;                     // cevap / tanışma kabulü bu karta dönecek
+        p.src_lon   = s_my_lon;
+        int32_t plat, plon;                         // paketli yapının alanına adres verilemez
+        dir_point(point_name, r, &plat, &plon);
+        p.dest_lat  = plat;
+        p.dest_lon  = plon;
+        snprintf(p.name, sizeof(p.name), "%s", name_field);
+        snprintf(p.text, sizeof(p.text), "%s", text);
+        txq_push(&p, r * 150);                      // iki kopya aynı anda kanala çıkmasın
+    }
+}
+
+// Ben bu paketin rehber kartıyım (noktaya en yakın): işle.
+static void dir_home_handle(const mesh_packet_t *p)
+{
+    // Aynı paketi iki kez işleme (tekrar yayınlar, gecikmiş kopyalar)
+    static struct { uint8_t src[ID_LEN]; uint16_t id; uint8_t type, leg; } done[8];
+    static int done_next = 0;
+    for (int i = 0; i < 8; i++) {
+        if (done[i].id == p->msg_id && done[i].type == p->type && done[i].leg == p->leg &&
+            id_equal(done[i].src, p->source_id)) {
+            return;
+        }
+    }
+    id_copy(done[done_next].src, p->source_id);
+    done[done_next].id = p->msg_id; done[done_next].type = p->type; done[done_next].leg = p->leg;
+    done_next = (done_next + 1) % 8;
+
+    char norm[NICK_MAX + 1], l2[40], l3[40];
+    dir_norm(p->name, norm, sizeof(norm));
+
+    if (p->type == MSG_TYPE_DIR_REG) {
+        if (p->text[0] == 'D') {
+            dir_del(norm, p->src_user);
+            ESP_LOGI(TAG, "REHBER: '%s' %08" PRIX32 " silindi", norm, p->src_user);
+        } else {
+            dir_put(norm, p->src_user, p->source_id, p->src_lat, p->src_lon);
+            ESP_LOGI(TAG, "REHBER: '%s' %08" PRIX32 " kaydedildi (%d kayit)", norm, p->src_user, dir_count());
+        }
+        snprintf(l2, sizeof(l2), "%.12s", norm);
+        snprintf(l3, sizeof(l3), "kayit: %d", dir_count());
+        display_show("REHBER KAYDI", l2, p->text[0] == 'D' ? "silindi" : "kaydedildi", l3);
+        return;
+    }
+
+    if (p->type == MSG_TYPE_DIR_QUERY) {
+        // En son kaydolan en fazla 3 kişi; konumları ~1 km'ye yuvarlanır, kart verilmez
+        mesh_packet_t r = {0};
+        r.type      = MSG_TYPE_DIR_RESULT;
+        r.msg_id    = p->msg_id;
+        r.leg       = p->leg;
+        id_copy(r.source_id, s_my_id);
+        id_copy(r.dest_id, p->source_id);
+        r.dest_user = p->src_user;
+        r.src_lat   = s_my_lat;
+        r.src_lon   = s_my_lon;
+        r.dest_lat  = p->src_lat;
+        r.dest_lon  = p->src_lon;
+        r.flags     = loc_known(r.dest_lat, r.dest_lon) ? 0 : FLAG_FLOOD;
+        snprintf(r.name, sizeof(r.name), "%s", norm);
+        int64_t now = esp_timer_get_time();
+        bool taken[DIR_SIZE] = {0};
+        int n = 0;
+        while (n < DIR_MAX_RESULTS) {
+            int best = -1;
+            for (int i = 0; i < DIR_SIZE; i++) {
+                dir_entry_t *e = &s_dir[i];
+                if (taken[i] || !e->used || now - e->updated_us > DIR_TTL_US || strcmp(e->name, norm) != 0) continue;
+                if (best < 0 || e->updated_us > s_dir[best].updated_us) best = i;
+            }
+            if (best < 0) break;
+            taken[best] = true;
+            dir_hit_t h = {
+                .user  = s_dir[best].user,
+                .lat   = coarse_udeg(s_dir[best].lat),
+                .lon   = coarse_udeg(s_dir[best].lon),
+                .age_h = (uint16_t)((now - s_dir[best].updated_us) / (3600LL * 1000000)),
+            };
+            memcpy(r.text + 1 + n * sizeof(dir_hit_t), &h, sizeof(h));
+            n++;
+        }
+        r.text[0] = (char)n;
+        ESP_LOGI(TAG, "REHBER: '%s' arandi, %d kisi bulundu", norm, n);
+        snprintf(l2, sizeof(l2), "%.12s", norm);
+        snprintf(l3, sizeof(l3), "bulunan: %d", n);
+        display_show("REHBER ARAMASI", l2, l3, "");
+        route(&r, 50 + esp_random() % 100);
+        return;
+    }
+
+    if (p->type == MSG_TYPE_INTRO) {
+        // Arayan kişinin kartını bilmeden yolladığı istek: kişinin kartına ben iletirim.
+        dir_entry_t *e = dir_find_user(p->dest_user);
+        if (e == NULL) {
+            ESP_LOGW(TAG, "REHBER: tanisma istegi, %08" PRIX32 " rehberde yok", p->dest_user);
+            return;
+        }
+        mesh_packet_t f = *p;
+        id_copy(f.dest_id, e->card);
+        f.dest_lat  = e->lat;
+        f.dest_lon  = e->lon;
+        f.leg       = (uint8_t)(p->leg + 0x10);
+        f.hop_count = 0;
+        memset(f.relay_id, 0, ID_LEN);
+        f.flags     = FLAG_FORWARDED | (loc_known(e->lat, e->lon) ? 0 : FLAG_FLOOD);
+        ESP_LOGI(TAG, "REHBER: tanisma istegi %08" PRIX32 " kisisinin kartina iletiliyor", p->dest_user);
+        route(&f, 50 + esp_random() % 100);
+    }
 }
 
 // =====================================================================
@@ -1922,8 +2532,9 @@ static void handle_command(phone_t *ph, char *line)
         id_hex12(s_my_id, card12, sizeof(card12));
         udeg_to_str(s_my_lat, lat, sizeof(lat));
         udeg_to_str(s_my_lon, lon, sizeof(lon));
-        snprintf(reply, sizeof(reply), "ID %s %08" PRIX32 " %s %s %" PRIu32 "\n",
-                 card12, user, lat, lon, s_range_m);
+        // ID <kart> <kişi> <enlem> <boylam> <menzil> <kurulu 0/1> <yer adı|->
+        snprintf(reply, sizeof(reply), "ID %s %08" PRIX32 " %s %s %" PRIu32 " %d %s\n",
+                 card12, user, lat, lon, s_range_m, s_claimed ? 1 : 0, s_label[0] ? s_label : "-");
         ble_send_to(ph, reply);                     // 1) tamam, seni tanıdım
         if (inbox_flush(ph) == 0) {                 // 2) sen yokken gelenler
             show_home();                            //    hiç yoksa ana ekran
@@ -2017,8 +2628,195 @@ static void handle_command(phone_t *ph, char *line)
         return;
     }
 
-    // ---- SETLOC <enlem> <boylam> | SETLOC - : bu kartın konumu ----
+    // ---- CHAL: yönetici girişi / kurulum için tek kullanımlık sayı ----
+    // CHAL <tuz> <sayı> <kurulu 0/1>
+    if (strcmp(line, "CHAL") == 0) {
+        esp_fill_random(ph->nonce, sizeof(ph->nonce));
+        ph->nonce_valid = true;
+        char salt_hex[40], nonce_hex[40];
+        bytes_to_hex(s_pw_salt, sizeof(s_pw_salt), salt_hex);
+        bytes_to_hex(ph->nonce, sizeof(ph->nonce), nonce_hex);
+        snprintf(reply, sizeof(reply), "CHAL %s %s %d\n", salt_hex, nonce_hex, s_claimed ? 1 : 0);
+        ble_send_to(ph, reply);
+        return;
+    }
+
+    // ---- CLAIM <kurulum kodu> <şifre özeti>: kartı ilk kez kur ----
+    // Şifre özeti = SHA-256(tuz || şifre), 64 hex. Kod kartın ekranında yazıyor.
+    if (strncmp(line, "CLAIM ", 6) == 0) {
+        if (s_claimed) {
+            ble_send_to(ph, "ERR kart zaten kurulu\n");
+            return;
+        }
+        if (admin_locked(ph)) return;
+        char *end;
+        unsigned long code = strtoul(line + 6, &end, 10);
+        uint8_t hash[32];
+        if (end != line + 12 || *end != ' ' || !hex_to_bytes(end + 1, hash, 32)) {
+            ble_send_to(ph, "ERR bicim: CLAIM <kod> <ozet>\n");
+            return;
+        }
+        if (code != s_setup_code) {
+            admin_fail();
+            ESP_LOGW(TAG, "Kurulum kodu yanlis");
+            ble_send_to(ph, "ERR kurulum kodu yanlis\n");
+            return;
+        }
+        memcpy(s_pw_hash, hash, sizeof(s_pw_hash));
+        s_claimed = true;
+        s_admin_fails = 0;
+        ph->admin = true;                           // kuran kişi yönetici olarak devam eder
+        settings_save();
+        ESP_LOGW(TAG, "Kart kuruldu (yonetici sifresi kaydedildi)");
+        ble_send_to(ph, "OK CLAIM\n");
+        show_home();
+        return;
+    }
+
+    // ---- ADMIN <cevap>: yönetici girişi. Cevap = SHA-256(sayı || şifre özeti) ----
+    if (strncmp(line, "ADMIN ", 6) == 0) {
+        if (!s_claimed) {
+            ble_send_to(ph, "ERR once kart kurulumu\n");
+            return;
+        }
+        if (admin_locked(ph)) return;
+        uint8_t resp[32], expected[32];
+        if (!ph->nonce_valid || !hex_to_bytes(line + 6, resp, 32)) {
+            ble_send_to(ph, "ERR once CHAL\n");
+            return;
+        }
+        ph->nonce_valid = false;                    // sayı bir kez kullanılır
+        sha256_two(ph->nonce, sizeof(ph->nonce), s_pw_hash, sizeof(s_pw_hash), expected);
+        if (!ct_equal(resp, expected, 32)) {
+            admin_fail();
+            ESP_LOGW(TAG, "Yonetici sifresi yanlis");
+            ble_send_to(ph, "ERR sifre yanlis\n");
+            return;
+        }
+        s_admin_fails = 0;
+        ph->admin = true;
+        ESP_LOGW(TAG, "Yonetici girisi: %s", ph->name);
+        ble_send_to(ph, "OK ADMIN\n");
+        return;
+    }
+
+    // ---- SETPASS <yeni şifre özeti>: şifre değiştir (tuz aynı kalır) ----
+    if (strncmp(line, "SETPASS ", 8) == 0) {
+        if (!require_admin(ph)) return;
+        uint8_t hash[32];
+        if (!hex_to_bytes(line + 8, hash, 32)) {
+            ble_send_to(ph, "ERR ozet hatali\n");
+            return;
+        }
+        memcpy(s_pw_hash, hash, sizeof(s_pw_hash));
+        settings_save();
+        ble_send_to(ph, "OK SETPASS\n");
+        return;
+    }
+
+    // ---- SETLABEL <yer adı> | SETLABEL - : kartın adresi / yer adı ----
+    if (strncmp(line, "SETLABEL ", 9) == 0) {
+        if (!require_admin(ph)) return;
+        const char *t = line + 9;
+        if (strcmp(t, "-") == 0) s_label[0] = '\0';
+        else clean_label(t, s_label, sizeof(s_label));
+        settings_save();
+        snprintf(reply, sizeof(reply), "OK SETLABEL %s\n", s_label[0] ? s_label : "-");
+        ble_send_to(ph, reply);
+        show_home();
+        return;
+    }
+
+    // ---- DIRREG: adımla rehbere kaydol (ad = HELLO'daki ad) ----
+    if (strcmp(line, "DIRREG") == 0 || strncmp(line, "DIRDEL ", 7) == 0) {
+        bool del = line[3] == 'D';
+        char norm[NICK_MAX + 1];
+        dir_norm(del ? line + 7 : ph->name, norm, sizeof(norm));
+        if (norm[0] == '\0') {
+            ble_send_to(ph, "ERR ad bos\n");
+            return;
+        }
+        if (txq_free_count() < DIR_REPLICAS) {
+            ble_send_to(ph, "ERR kart mesgul\n");
+            return;
+        }
+        dir_send(MSG_TYPE_DIR_REG, norm, ph->user, 0, norm, del ? "D" : "A");
+        ble_send_to(ph, del ? "OK DIRDEL\n" : "OK DIRREG\n");
+        ESP_LOGI(TAG, "Rehber %s: '%s' %08" PRIX32, del ? "silme" : "kaydi", norm, ph->user);
+        return;
+    }
+
+    // ---- DIRFIND <ad>: rehberde ara (sonuç sonra DIRRES ile gelir) ----
+    if (strncmp(line, "DIRFIND ", 8) == 0) {
+        char norm[NICK_MAX + 1];
+        dir_norm(line + 8, norm, sizeof(norm));
+        int64_t now = esp_timer_get_time();
+        if (norm[0] == '\0') {
+            ble_send_to(ph, "ERR ad bos\n");
+            return;
+        }
+        if (ph->last_dir_us != 0 && now - ph->last_dir_us < 5 * 1000000LL) {
+            ble_send_to(ph, "ERR cok sik arama\n");  // ağı aramayla doldurmasın
+            return;
+        }
+        if (txq_free_count() < DIR_REPLICAS) {
+            ble_send_to(ph, "ERR kart mesgul\n");
+            return;
+        }
+        ph->last_dir_us = now;
+        dir_send(MSG_TYPE_DIR_QUERY, norm, ph->user, 0, norm, "");
+        snprintf(reply, sizeof(reply), "OK DIRFIND %s\n", norm);
+        ble_send_to(ph, reply);
+        return;
+    }
+
+    // ---- INTRO <kişi> <onun adı>|<mesaj>: tanışma isteği (rehber üzerinden) ----
+    if (strncmp(line, "INTRO ", 6) == 0) {
+        uint32_t target;
+        if (!hex8_to_user(line + 6, &target)) {
+            ble_send_to(ph, "ERR kisi hatali\n");
+            return;
+        }
+        const char *rest = next_token(line + 6);
+        const char *bar = strchr(rest, '|');
+        if (bar == NULL || bar == rest) {
+            ble_send_to(ph, "ERR bicim: INTRO <kisi> <ad>|<mesaj>\n");
+            return;
+        }
+        char tname[NICK_MAX + 8], norm[NICK_MAX + 1];
+        int nlen = (int)(bar - rest) < (int)sizeof(tname) - 1 ? (int)(bar - rest) : (int)sizeof(tname) - 1;
+        memcpy(tname, rest, nlen);
+        tname[nlen] = '\0';
+        dir_norm(tname, norm, sizeof(norm));
+        if (txq_free_count() < DIR_REPLICAS) {
+            ble_send_to(ph, "ERR kart mesgul\n");
+            return;
+        }
+        // Kişi bu karttaysa rehbere gitmeye gerek yok: doğrudan ver
+        if (phone_by_user(target) != NULL) {
+            mesh_packet_t in = {0};
+            in.type = MSG_TYPE_INTRO;
+            in.msg_id = s_next_msg_id++;
+            id_copy(in.source_id, s_my_id);
+            id_copy(in.dest_id, s_my_id);
+            in.src_user = ph->user;
+            in.dest_user = target;
+            in.src_lat = s_my_lat;
+            in.src_lon = s_my_lon;
+            snprintf(in.name, sizeof(in.name), "%s", ph->name);
+            snprintf(in.text, sizeof(in.text), "%s", bar + 1);
+            deliver_local(&in);
+        } else {
+            dir_send(MSG_TYPE_INTRO, norm, ph->user, target, ph->name, bar + 1);
+        }
+        snprintf(reply, sizeof(reply), "OK INTRO %08" PRIX32 "\n", target);
+        ble_send_to(ph, reply);
+        return;
+    }
+
+    // ---- SETLOC <enlem> <boylam> | SETLOC - : bu kartın konumu (yönetici) ----
     if (strncmp(line, "SETLOC ", 7) == 0) {
+        if (!require_admin(ph)) return;
         int32_t new_lat, new_lon = LOC_UNKNOWN;
         const char *s = line + 7;
         if (!str_to_udeg(s, true, &new_lat)) {
@@ -2045,6 +2843,7 @@ static void handle_command(phone_t *ph, char *line)
 
     // ---- SETRANGE <metre>: sanal menzil (0 = kapalı) ----
     if (strncmp(line, "SETRANGE ", 9) == 0) {
+        if (!require_admin(ph)) return;
         char *end;
         unsigned long m = strtoul(line + 9, &end, 10);
         if (end == line + 9 || (*end != '\0' && *end != ' ') || m > 1000000UL) {
@@ -2332,6 +3131,15 @@ static void hopwait_service(void)
         if (!w->used || now < w->deadline_us) continue;
         if (w->retries_left == 0) {
             w->used = false;
+            if (is_point_packet(&w->p)) {
+                // Noktaya benden yakın kart yok: rehber kartı benim
+                if (my_loc_known()) {
+                    ESP_LOGI(TAG, "  -> #%04X %s: noktaya en yakin kart benim, rehber olarak isliyorum",
+                             w->p.msg_id, type_name(w->p.type));
+                    dir_home_handle(&w->p);
+                }
+                continue;
+            }
             ESP_LOGW(TAG, "  -> #%04X %s icin sonraki kart duyulmadi, birakildi (uctan uca yedek devrede)",
                      w->p.msg_id, type_name(w->p.type));
             continue;
@@ -2396,7 +3204,8 @@ static void handle_packet(mesh_packet_t *p, int rssi)
         seen_mark_handled(p, true);
         // Cevapların cevabı yok: son atlamayı kısa onayla kapat (yoksa yayan boşuna tekrarlar).
         // Mesaj ve MOVED'de cevabın kendisi (ACK/STORED/MOVED_ACK) onay yerine geçer.
-        if (p->type == MSG_TYPE_ACK || p->type == MSG_TYPE_STORED || p->type == MSG_TYPE_MOVED_ACK) {
+        if (p->type == MSG_TYPE_ACK || p->type == MSG_TYPE_STORED || p->type == MSG_TYPE_MOVED_ACK ||
+            p->type == MSG_TYPE_DIR_RESULT || p->type == MSG_TYPE_INTRO) {
             send_hopack(p);
         }
         deliver_local(p);
@@ -2477,6 +3286,19 @@ void app_main(void)
         nvs_flash_init();
     }
     settings_load();
+    psa_crypto_init();                              // SHA-256 için
+    if (!s_claimed) {
+        new_setup_code();                           // ekranda gösterilecek kurulum kodu
+    }
+    dir_load();
+
+    // BOOT düğmesi: basılı tutunca şifre sıfırlanır (iç direnç yukarı çeker, basınca 0)
+    gpio_config_t btn = {
+        .pin_bit_mask = 1ULL << RESET_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_config(&btn);
 
     // Kart kimliği: MAC adresinin tamamı (6 bayt)
     esp_read_mac(s_my_id, ESP_MAC_WIFI_STA);
@@ -2544,6 +3366,10 @@ void app_main(void)
 
         // ---- 6. Sırada bekleyen paket varsa ve kanal boşsa gönder ----
         txq_service();
+
+        // ---- 7. Rehber kayıtlarını kalıcı belleğe yaz, BOOT düğmesine bak ----
+        dir_save_service();
+        reset_button_service();
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }

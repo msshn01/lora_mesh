@@ -15,12 +15,17 @@ import com.example.lorameshapp.data.LastCard
 import com.example.lorameshapp.data.UserPrefs
 import com.example.lorameshapp.data.db.CardEntity
 import com.example.lorameshapp.data.db.ContactEntity
+import com.example.lorameshapp.data.db.IntroEntity
 import com.example.lorameshapp.data.db.MessageEntity
 import com.example.lorameshapp.data.db.MessageStatus
 import com.example.lorameshapp.data.repository.MeshRepository
 import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.shortName
+import com.example.lorameshapp.util.AdminCrypto
+import com.example.lorameshapp.util.DirHit
+import com.example.lorameshapp.util.Directory
 import com.example.lorameshapp.util.NotificationHelper
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
@@ -67,6 +73,8 @@ class BleConnectionManager private constructor(
         const val MAX_TEXT_LEN = 47          // kartın kabul ettiği en uzun metin (ASCII)
         private const val MAX_LOG_LINES = 500
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L   // bağlandıktan sonra ID gelmezse vazgeç
+        private const val REPLY_TIMEOUT_MS = 10_000L       // kurulum/rehber komutunun cevabı
+        private const val DIR_REFRESH_MS = 6L * 24 * 3600 * 1000   // rehber kaydı 7 gün geçerli: 6 günde tazele
 
         @Volatile
         private var INSTANCE: BleConnectionManager? = null
@@ -131,6 +139,14 @@ class BleConnectionManager private constructor(
     private val _sendEvents = MutableSharedFlow<SendEvent>()
     val sendEvents: SharedFlow<SendEvent> = _sendEvents.asSharedFlow()
 
+    // Bu bağlantıda yönetici girişi yapıldı mı (kart bağlantı kopunca unutur, biz de unuturuz)
+    private val _isAdmin = MutableStateFlow(false)
+    val isAdmin: StateFlow<Boolean> = _isAdmin.asStateFlow()
+
+    // Rehber arama sonuçları: (aranan ad, kişiler). İki rehber noktasından iki cevap gelebilir.
+    private val _dirResults = MutableSharedFlow<Pair<String, List<DirHit>>>(extraBufferCapacity = 8)
+    val dirResults: SharedFlow<Pair<String, List<DirHit>>> = _dirResults.asSharedFlow()
+
     // Kart her komuta (HELLO ya da SEND) sırayla TAM BİR cevap verir:
     //   HELLO -> ID ya da ERR,   SEND -> SENT ya da ERR
     // Bu yüzden yazılan her komutu sıraya koyuyoruz; ID/SENT/ERR gelince en baştakiyle
@@ -139,7 +155,9 @@ class BleConnectionManager private constructor(
     private sealed class Pending {
         object Hello : Pending()
         data class Send(val localId: Long) : Pending()
-        class Other(val cmd: String) : Pending()      // SETLOC / SETRANGE / PREV -> OK ya da ERR
+        // SETLOC / SETRANGE / PREV / CHAL / CLAIM / ADMIN / DIR... -> OK (ya da CHAL) veya ERR.
+        // reply verilirse cevap satırı oraya yazılır (bekleyen kod sonucu görür).
+        class Other(val cmd: String, val reply: CompletableDeferred<String>? = null) : Pending()
     }
     private val pendingResponses = ConcurrentLinkedQueue<Pending>()
 
@@ -347,6 +365,10 @@ class BleConnectionManager private constructor(
         bluetoothGatt?.close()
         bluetoothGatt = null
         rxCharacteristic = null
+        _isAdmin.value = false
+        for (p in pendingResponses) {
+            if (p is Pending.Other) p.reply?.complete("ERR baglanti koptu")
+        }
         pendingResponses.clear()
         synchronized(gattWriteQueue) {
             gattWriteQueue.clear()
@@ -417,17 +439,178 @@ class BleConnectionManager private constructor(
         )
     }
 
-    // Bağlı kartın konumunu yazar (null = sil). Kart cevabı "OK SETLOC" ile gelir.
-    fun setCardLocation(lat: Double?, lon: Double?) {
-        if (_connectionState.value !is ConnectionState.Connected) return
+    // Bağlı kartın konumunu yazar (null = sil). Yönetici girişi gerekir. null = başarılı
+    suspend fun setCardLocation(lat: Double?, lon: Double?): String? {
         val line = if (lat == null || lon == null) "SETLOC -" else "SETLOC ${locToken(lat)} ${locToken(lon)}"
-        writeLine(line, Pending.Other("SETLOC"))
+        val r = request(line, "SETLOC")
+        return if (r.startsWith("OK SETLOC")) null else errorText(r)
     }
 
-    // Sanal menzil (metre, 0 = kapalı): masa testinde çok atlamalı ağ kurmak için
-    fun setVirtualRange(meters: Int) {
-        if (_connectionState.value !is ConnectionState.Connected) return
-        writeLine("SETRANGE ${meters.coerceIn(0, 1_000_000)}", Pending.Other("SETRANGE"))
+    // Sanal menzil (metre, 0 = kapalı): masa testinde çok atlamalı ağ kurmak için. Yönetici girişi gerekir.
+    suspend fun setVirtualRange(meters: Int): String? {
+        val r = request("SETRANGE ${meters.coerceIn(0, 1_000_000)}", "SETRANGE")
+        return if (r.startsWith("OK SETRANGE")) null else errorText(r)
+    }
+
+    // Komutu yazar ve cevabını bekler (OK..., CHAL... ya da ERR...). Cevap gelmezse ERR döner.
+    // DİKKAT: parseLine içinden çağırma (cevabı okuyan döngüyü kilitler): scope.launch içinde çağır.
+    private suspend fun request(line: String, cmd: String): String {
+        if (_connectionState.value !is ConnectionState.Connected) return "ERR bagli degil"
+        val reply = CompletableDeferred<String>()
+        val pending = Pending.Other(cmd, reply)
+        writeLine(line, pending)
+        val r = withTimeoutOrNull(REPLY_TIMEOUT_MS) { reply.await() }
+        if (r == null) {
+            pendingResponses.remove(pending)
+            return "ERR kart cevap vermedi"
+        }
+        return r
+    }
+
+    // Kartın ERR satırını kullanıcıya gösterilecek cümleye çevirir
+    private fun errorText(line: String): String {
+        val e = line.removePrefix("ERR").trim()
+        return when {
+            e.startsWith("kilitli") -> {
+                val sec = e.split(" ").getOrNull(1)?.toIntOrNull()
+                "Çok fazla yanlış deneme. " + (if (sec != null) "${(sec + 59) / 60} dk sonra" else "Biraz sonra") + " tekrar deneyin."
+            }
+            e.startsWith("kurulum kodu") -> "Kurulum kodu yanlış (kartın ekranındaki 6 haneli kod)."
+            e.startsWith("sifre") -> "Şifre yanlış."
+            e.startsWith("kart zaten kurulu") -> "Bu kart zaten kurulmuş. Yönetici şifresiyle giriş yapın."
+            e.startsWith("once kart kurulumu") -> "Kart henüz kurulmamış."
+            e.startsWith("yetki yok") -> "Yönetici girişi gerekli."
+            e.startsWith("bagli degil") -> "Karta bağlı değilsiniz."
+            e.startsWith("kart cevap vermedi") -> "Kart cevap vermedi. Tekrar deneyin."
+            e.startsWith("baglanti koptu") -> "Bağlantı koptu."
+            e.startsWith("cok sik arama") -> "Çok sık arama yapıldı. Birkaç saniye bekleyin."
+            e.startsWith("kart mesgul") -> "Kart şu an meşgul. Biraz sonra tekrar deneyin."
+            line.startsWith("CHAL") || line.startsWith("OK") -> "Beklenmeyen cevap: $line"
+            else -> "Kart reddetti: $e"
+        }
+    }
+
+    // Kartın tuzunu ve tek kullanımlık sayısını alır: (tuz, sayı) ya da hata
+    private suspend fun challenge(): Result<Pair<String, String>> {
+        val r = request("CHAL", "CHAL")
+        val p = r.split(" ")
+        if (p[0] != "CHAL" || p.size < 4) return Result.failure(Exception(errorText(r)))
+        return Result.success(p[1] to p[2])
+    }
+
+    // Kartı ilk kez kur: kartın ekranındaki kod + yeni yönetici şifresi. null = başarılı
+    suspend fun claimCard(setupCode: String, password: String): String? {
+        val (salt, _) = challenge().getOrElse { return it.message }
+        val hash = AdminCrypto.toHex(AdminCrypto.passwordHash(salt, password))
+        val r = request("CLAIM $setupCode $hash", "CLAIM")
+        if (!r.startsWith("OK CLAIM")) return errorText(r)
+        _isAdmin.value = true
+        (_connectionState.value as? ConnectionState.Connected)?.let { _connectionState.value = it.copy(claimed = true) }
+        addLog("Kart kuruldu, yönetici girişi yapıldı")
+        return null
+    }
+
+    // Yönetici girişi. Şifre karta gitmez: SHA-256(sayı || SHA-256(tuz || şifre)) gider.
+    suspend fun adminLogin(password: String): String? {
+        val (salt, nonce) = challenge().getOrElse { return it.message }
+        val r = request("ADMIN ${AdminCrypto.loginResponse(nonce, salt, password)}", "ADMIN")
+        if (!r.startsWith("OK ADMIN")) return errorText(r)
+        _isAdmin.value = true
+        addLog("Yönetici girişi yapıldı")
+        return null
+    }
+
+    suspend fun changeAdminPassword(newPassword: String): String? {
+        val (salt, _) = challenge().getOrElse { return it.message }
+        val r = request("SETPASS ${AdminCrypto.toHex(AdminCrypto.passwordHash(salt, newPassword))}", "SETPASS")
+        return if (r.startsWith("OK SETPASS")) null else errorText(r)
+    }
+
+    // Kartın yer adı (null/boş = sil). Kart sadece harf, rakam, boşluk ve . , - / kabul eder.
+    suspend fun setCardLabel(label: String?): String? {
+        val clean = normalizeText(label ?: "", 24).filter { it.isLetterOrDigit() || it in " .,-/" }.trim()
+        val r = request("SETLABEL ${clean.ifEmpty { "-" }}", "SETLABEL")
+        return if (r.startsWith("OK SETLABEL")) null else errorText(r)
+    }
+
+    // ---- Rehber ----
+
+    // "Adımla bulunabilirim" açılıp kapanınca: kaydı hemen ekle/sil
+    fun setDirectoryVisible(visible: Boolean) {
+        scope.launch {
+            repository.userPrefs.saveDirVisible(visible)
+            connectedCardId?.let { syncDirectory(it, force = visible) }
+        }
+    }
+
+    // Rehber kaydını güncel tutar: sadece kart ya da ad değişince (ya da 6 günde bir) yazar.
+    // Her bağlanışta yazmak ağa gereksiz yük olurdu.
+    private suspend fun syncDirectory(cardId: String, force: Boolean = false) {
+        val prefs = repository.userPrefs
+        val visible = prefs.dirVisibleFlow.firstOrNull() ?: false
+        val nick = UserPrefs.sanitizeNickname(repository.userDataFlow.firstOrNull()?.nickname ?: "")
+        val name = Directory.norm(nick)
+        val reg = prefs.dirRegistrationFlow.firstOrNull()
+
+        if (reg != null && (!visible || reg.name != name)) {
+            val r = request("DIRDEL ${reg.name}", "DIRDEL")
+            if (r.startsWith("OK")) {
+                prefs.saveDirRegistration(null)
+                addLog("Rehber kaydı silindi: ${reg.name}")
+            }
+        }
+        if (!visible || name.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val current = prefs.dirRegistrationFlow.firstOrNull()
+        if (force || current == null || current.cardId != cardId || current.name != name || now - current.at > DIR_REFRESH_MS) {
+            val r = request("DIRREG", "DIRREG")
+            if (r.startsWith("OK")) {
+                prefs.saveDirRegistration(UserPrefs.DirRegistration(name, cardId, now))
+                addLog("Rehbere kaydolundu: '$name' (ESP-${cardId.takeLast(4)})")
+            } else {
+                addLog("Rehber kaydı yapılamadı: ${errorText(r)}")
+            }
+        }
+    }
+
+    // Adla ara: sonuçlar sonra dirResults akışından gelir. null = arama yola çıktı
+    suspend fun findByName(name: String): String? {
+        val n = Directory.norm(UserPrefs.sanitizeNickname(name))
+        if (n.isEmpty()) return "Aranacak adı yazın."
+        val r = request("DIRFIND $n", "DIRFIND")
+        return if (r.startsWith("OK DIRFIND")) null else errorText(r)
+    }
+
+    // Tanışma isteği: rehber üzerinden gider, kişi kabul ederse ondan mesaj gelir.
+    suspend fun sendIntro(targetUserId: String, targetName: String, rawText: String): String? {
+        val text = normalizeText(rawText).replace('|', '/').ifEmpty { "Merhaba" }
+        val name = Directory.norm(UserPrefs.sanitizeNickname(targetName))
+        val r = request("INTRO ${targetUserId.uppercase(Locale.ROOT)} $name|$text", "INTRO")
+        return if (r.startsWith("OK INTRO")) null else errorText(r)
+    }
+
+    // Tanışma isteğini kabul et: kişiyi rehbere ekle ve ona mesaj at.
+    // İlk mesaj karşı tarafa bizim kartımızı ve kimliğimizi taşır: o da bizi otomatik ekler.
+    suspend fun acceptIntro(intro: IntroEntity, replyText: String) {
+        repository.saveContact(
+            ContactEntity(
+                userId = intro.fromUserId,
+                name = intro.name,
+                cardId = intro.cardId,
+                lastSeen = System.currentTimeMillis(),
+                cardLat = intro.lat,
+                cardLon = intro.lon
+            )
+        )
+        repository.saveCard(
+            CardEntity(cardId = intro.cardId, shortName = "ESP-${intro.cardId.takeLast(4)}", lat = intro.lat, lon = intro.lon)
+        )
+        repository.setIntroStatus(intro.fromUserId, IntroEntity.STATUS_ACCEPTED)
+        sendMessage(intro.cardId, intro.fromUserId, replyText.ifBlank { "Merhaba, istegini kabul ettim" })
+    }
+
+    suspend fun rejectIntro(intro: IntroEntity) {
+        repository.setIntroStatus(intro.fromUserId, IntroEntity.STATUS_REJECTED)
     }
 
     private fun writeLine(line: String, pending: Pending) {
@@ -444,6 +627,7 @@ class BleConnectionManager private constructor(
     private fun writeFailed(task: WriteTask, reason: String) {
         pendingResponses.remove(task.pending)
         val p = task.pending
+        if (p is Pending.Other) p.reply?.complete("ERR yazilamadi")
         if (p is Pending.Send) {
             scope.launch {
                 repository.updateMessageStatus(p.localId, MessageStatus.FAILED)
@@ -533,7 +717,7 @@ class BleConnectionManager private constructor(
         if (parts.isEmpty()) return
 
         when (parts[0]) {
-            // ID <KART_12HEX> <KISI_8HEX> <ENLEM> <BOYLAM> <MENZIL>
+            // ID <KART_12HEX> <KISI_8HEX> <ENLEM> <BOYLAM> <MENZIL> <KURULU 0/1> <YER ADI|->
             "ID" -> {
                 popPending<Pending.Hello>()
                 if (parts.size >= 2) {
@@ -541,12 +725,18 @@ class BleConnectionManager private constructor(
                     val lat = parseLocToken(parts.getOrNull(3))
                     val lon = parseLocToken(parts.getOrNull(4))
                     val range = parts.getOrNull(5)?.toIntOrNull() ?: 0
+                    val claimed = parts.getOrNull(6) != "0"           // eski firmware bu alanı yollamaz
+                    val label = line.split(" ", limit = 8).getOrNull(7)?.trim()?.takeIf { it.isNotEmpty() && it != "-" }
                     val firstHello = connectedCardId == null
                     connectedCardId = cardId
                     handshakeJob?.cancel()
-                    _connectionState.value = ConnectionState.Connected(cardId, lat, lon, range)
-                    addLog("Kart bağlantısı doğrulandı: ESP-${cardId.takeLast(4)} ($cardId)")
+                    if (firstHello) _isAdmin.value = false
+                    _connectionState.value = ConnectionState.Connected(cardId, lat, lon, range, claimed, label)
+                    addLog("Kart bağlantısı doğrulandı: ESP-${cardId.takeLast(4)} ($cardId)" + (label?.let { " · $it" } ?: ""))
                     repository.setCardLocation(cardId, lat, lon)
+                    repository.setCardLabel(cardId, label)
+                    // Rehber kaydı (ad değiştiyse ya da başka karta geçtiysek). Cevap bekler: ayrı iş.
+                    scope.launch { syncDirectory(cardId) }
 
                     // Başka bir karttan geldiysek eski kart(lar)a "artık buradayım" dedir:
                     // eski kart bekleyen mesajlarımı ve sonraki mesajları buraya yönlendirsin.
@@ -577,7 +767,7 @@ class BleConnectionManager private constructor(
 
             // OK <KOMUT> ...  (SETLOC / SETRANGE / PREV kabul edildi)
             "OK" -> {
-                popPending<Pending.Other>()
+                popPending<Pending.Other>()?.reply?.complete(line)
                 val state = _connectionState.value as? ConnectionState.Connected
                 when (parts.getOrNull(1)) {
                     "SETLOC" -> {
@@ -595,10 +785,57 @@ class BleConnectionManager private constructor(
                         if (state != null) _connectionState.value = state.copy(rangeM = range)
                         addLog("Sanal menzil: $range m")
                     }
+                    "SETLABEL" -> {
+                        val label = line.split(" ", limit = 3).getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() && it != "-" }
+                        if (state != null) {
+                            _connectionState.value = state.copy(label = label)
+                            repository.setCardLabel(state.meshId, label)
+                        }
+                        addLog("Kartın yer adı: ${label ?: "(yok)"}")
+                    }
                     "PREV" -> {
                         // Sadece "yola çıktı": asıl sonuç MOVED / MOVEFAIL ile gelir
                         addLog("Eski karta taşınma bildirimi yola çıktı (ESP-${parts.getOrNull(2)?.takeLast(4)})")
                     }
+                }
+            }
+
+            // CHAL <TUZ> <SAYI> <KURULU>: yönetici girişi / kurulum için
+            "CHAL" -> {
+                popPending<Pending.Other>()?.reply?.complete(line)
+            }
+
+            // DIRRES <sayı> [<kişi> <enlem> <boylam> <saat>]... <aranan ad>
+            "DIRRES" -> {
+                val res = Directory.parseResult(line) ?: return
+                addLog("Rehber sonucu '${res.first}': ${res.second.size} kişi")
+                _dirResults.emit(res)
+            }
+
+            // INTRO <KIMDEN_8HEX> <KART_12HEX> <ENLEM> <BOYLAM> <ad>|<metin>: tanışma isteği
+            "INTRO" -> {
+                val p = line.split(" ", limit = 6)
+                if (p.size < 6) return
+                val from = p[1].uppercase(Locale.ROOT)
+                val card = p[2].uppercase(Locale.ROOT)
+                val rest = p[5]
+                val bar = rest.indexOf('|')
+                val name = (if (bar >= 0) rest.substring(0, bar) else rest).trim().ifEmpty { shortName(from) }
+                val text = if (bar >= 0) rest.substring(bar + 1).trim() else ""
+                val isNew = repository.saveIntro(
+                    IntroEntity(
+                        fromUserId = from, name = name, cardId = card,
+                        lat = parseLocToken(p[3]), lon = parseLocToken(p[4]), text = text
+                    )
+                )
+                addLog("Tanışma isteği: $name ($from)")
+                if (isNew) {
+                    NotificationHelper.showIncomingMessageNotification(
+                        context = context,
+                        peerUserId = "intro-$from",
+                        senderName = "$name (tanışma isteği)",
+                        text = text.ifEmpty { "Seninle konuşmak istiyor" }
+                    )
                 }
             }
 
@@ -792,7 +1029,11 @@ class BleConnectionManager private constructor(
                     }
                     is Pending.Other -> {
                         addLog("${pending.cmd} reddedildi: $errText")
-                        _sendEvents.emit(SendEvent.Error("${pending.cmd}: $errText"))
+                        if (pending.reply != null) {
+                            pending.reply.complete(line)          // bekleyen ekran kendisi gösterir
+                        } else {
+                            _sendEvents.emit(SendEvent.Error("${pending.cmd}: $errText"))
+                        }
                     }
                     null -> addLog("Beklenmeyen ERR (bekleyen komut yok)")
                 }

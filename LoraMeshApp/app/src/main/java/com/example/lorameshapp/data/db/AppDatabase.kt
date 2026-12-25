@@ -8,12 +8,17 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [ContactEntity::class, CardEntity::class, MessageEntity::class], version = 4, exportSchema = false)
+@Database(
+    entities = [ContactEntity::class, CardEntity::class, MessageEntity::class, IntroEntity::class],
+    version = 5,
+    exportSchema = false
+)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun contactDao(): ContactDao
     abstract fun cardDao(): CardDao
     abstract fun messageDao(): MessageDao
+    abstract fun introDao(): IntroDao
 
     companion object {
         @Volatile
@@ -30,6 +35,18 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        // 4 -> 5: kartın yer adı ve rehberden gelen tanışma istekleri
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cards ADD COLUMN label TEXT")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS intros (" +
+                        "fromUserId TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, cardId TEXT NOT NULL, " +
+                        "lat REAL, lon REAL, text TEXT NOT NULL, receivedAt INTEGER NOT NULL, status TEXT NOT NULL)"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -37,7 +54,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "lora_mesh_database"
                 )
-                .addMigrations(MIGRATION_3_4)
+                .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
                 .fallbackToDestructiveMigration(dropAllTables = true)   // sadece göçü olmayan çok eski sürümler için
                 .build()
                 INSTANCE = instance

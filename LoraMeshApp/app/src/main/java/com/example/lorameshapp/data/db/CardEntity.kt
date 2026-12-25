@@ -9,5 +9,6 @@ data class CardEntity(
     val shortName: String,          // ör. "ESP-82C0"
     val lastSeen: Long = System.currentTimeMillis(),
     val lat: Double? = null,        // kartın konumu (SETLOC ile yazılan); null = bilinmiyor
-    val lon: Double? = null
+    val lon: Double? = null,
+    val label: String? = null       // kartı kuranın girdiği yer adı ("Sanayi Camii onu")
 )

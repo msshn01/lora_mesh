@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.lorameshapp.data.UserData
 import com.example.lorameshapp.data.UserPrefs
 import com.example.lorameshapp.data.db.AppDatabase
+import com.example.lorameshapp.data.db.IntroEntity
 import com.example.lorameshapp.data.db.CardEntity
 import com.example.lorameshapp.data.db.ContactEntity
 import com.example.lorameshapp.data.db.MessageEntity
@@ -17,6 +18,7 @@ class MeshRepository private constructor(context: Context) {
     private val contactDao = db.contactDao()
     private val cardDao = db.cardDao()
     private val messageDao = db.messageDao()
+    private val introDao = db.introDao()
     val userPrefs = UserPrefs(context)
 
     val activeChatPeer = MutableStateFlow<String?>(null)
@@ -26,6 +28,7 @@ class MeshRepository private constructor(context: Context) {
     val contactsFlow: Flow<List<ContactEntity>> = contactDao.getAllContactsFlow()
     val cardsFlow: Flow<List<CardEntity>> = cardDao.getAllCardsFlow()
     val messagesFlow: Flow<List<MessageEntity>> = messageDao.getAllMessagesFlow()
+    val pendingIntrosFlow: Flow<List<IntroEntity>> = introDao.getPendingFlow()
 
     fun getMessagesForUserFlow(peerUserId: String): Flow<List<MessageEntity>> =
         messageDao.getMessagesForUserFlow(peerUserId)
@@ -50,10 +53,34 @@ class MeshRepository private constructor(context: Context) {
 
     suspend fun saveCard(card: CardEntity) {
         val old = cardDao.getCardById(card.cardId)
+        var merged = card
+        if (card.lat == null && old != null) merged = merged.copy(lat = old.lat, lon = old.lon)
+        if (card.label == null && old != null) merged = merged.copy(label = old.label)
+        cardDao.upsertCard(merged)
+    }
+
+    // Kartın yer adını yaz (ID ya da OK SETLOC... cevabından), null = yer adı yok
+    suspend fun setCardLabel(cardId: String, label: String?) {
+        val old = cardDao.getCardById(cardId)
         cardDao.upsertCard(
-            if (card.lat == null && old != null) card.copy(lat = old.lat, lon = old.lon) else card
+            (old ?: CardEntity(cardId = cardId, shortName = "ESP-${cardId.takeLast(4)}"))
+                .copy(label = label, lastSeen = System.currentTimeMillis())
         )
     }
+
+    // Tanışma isteği geldi. Daha önce reddedilen kişiden gelen yeni istek yine gösterilir;
+    // kabul edilmiş (zaten rehberde olan) kişiden geliyorsa yeniden sorulmaz.
+    // true = yeni bekleyen istek oluştu (bildirim göster)
+    suspend fun saveIntro(intro: IntroEntity): Boolean {
+        val old = introDao.get(intro.fromUserId)
+        if (old?.status == IntroEntity.STATUS_ACCEPTED && contactDao.getContactById(intro.fromUserId) != null) {
+            return false
+        }
+        introDao.upsert(intro)
+        return old?.status != IntroEntity.STATUS_PENDING
+    }
+
+    suspend fun setIntroStatus(userId: String, status: String) = introDao.setStatus(userId, status)
 
     // Kart konumunu açıkça değiştir/sil (SETLOC cevabı): birleştirme yapmaz
     suspend fun setCardLocation(cardId: String, lat: Double?, lon: Double?) {
