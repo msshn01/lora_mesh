@@ -6,35 +6,57 @@ import android.content.Intent
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
+import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.lorameshapp.NetworksViewModel
 import com.example.lorameshapp.data.db.CardEntity
 import com.example.lorameshapp.model.ConnectionState
 import com.example.lorameshapp.model.FoundDevice
 import com.example.lorameshapp.model.shortName
+import com.example.lorameshapp.ui.components.EmptyState
+import com.example.lorameshapp.ui.components.rememberReduceMotion
+import com.example.lorameshapp.ui.theme.CodeStyle
+import com.example.lorameshapp.ui.theme.MeshTheme
+import com.example.lorameshapp.ui.theme.NumberStyle
 import com.example.lorameshapp.util.LocationUtil
 import kotlinx.coroutines.launch
 
@@ -44,184 +66,206 @@ val blePermissions: Array<String> =
     else
         arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NetworksScreen(
-    vm: NetworksViewModel = viewModel(factory = NetworksViewModel.Factory),
-    onConnectedNavToChats: () -> Unit = {}
-) {
+fun NetworksScreen(vm: NetworksViewModel) {
     val devices by vm.devices.collectAsState()
     val isScanning by vm.isScanning.collectAsState()
     val connectionState by vm.connectionState.collectAsState()
     val isAdmin by vm.isAdmin.collectAsState()
-    val scope = rememberCoroutineScope()
+    val knownCards by vm.repository.cardsFlow.collectAsState(initial = emptyList())
 
-    var onlyNodes by remember { mutableStateOf(false) }
+    var showOthers by remember { mutableStateOf(false) }
     var showCardSettings by remember { mutableStateOf(false) }
     var permissionDenied by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            vm.stopScan()
-        }
-    }
+    DisposableEffect(Unit) { onDispose { vm.stopScan() } }
 
-    // Taranan kartları CardEntity tablosuna kaydet
+    // Taranan kartları kart tablosuna yaz (yer adı ve konum bağlanınca gelir)
     LaunchedEffect(devices) {
         devices.forEach { d ->
             if (d.isLoraNode && d.meshId != null) {
-                vm.repository.saveCard(
-                    CardEntity(
-                        cardId = d.meshId,
-                        shortName = d.displayName,
-                        lastSeen = System.currentTimeMillis()
-                    )
-                )
+                vm.repository.saveCard(CardEntity(cardId = d.meshId, shortName = d.displayName, lastSeen = System.currentTimeMillis()))
             }
         }
     }
 
-    // Bağlanınca otomatik Sohbetler sekmesine geç
-    LaunchedEffect(connectionState) {
-        if (connectionState is ConnectionState.Connected) {
-            onConnectedNavToChats()
-        }
+    val enableBtLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (vm.isBluetoothOn) vm.startScan()
     }
-
-    val enableBtLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { if (vm.isBluetoothOn) vm.startScan() }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         if (results.values.all { it }) {
             permissionDenied = false
-            if (vm.isBluetoothOn) vm.startScan()
-            else enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            if (vm.isBluetoothOn) vm.startScan() else enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        } else permissionDenied = true
+    }
+    val startScan = { permissionLauncher.launch(blePermissions) }
+
+    val nodes = devices.filter { it.isLoraNode }.sortedByDescending { it.rssi }
+    val others = devices.filterNot { it.isLoraNode }
+    val conn = connectionState as? ConnectionState.Connected
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 24.dp)
+    ) {
+        item(key = "station") {
+            AnimatedContent(
+                targetState = conn,
+                contentKey = { it?.meshId },
+                transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(120)) },
+                label = "stationCard"
+            ) { c ->
+                when {
+                    c != null -> StationCard(c, onSettings = { showCardSettings = true }, onDisconnect = { vm.disconnectDevice() })
+                    connectionState is ConnectionState.Connecting -> ConnectingCard(onCancel = { vm.disconnectDevice() })
+                    else -> Spacer(Modifier.height(4.dp))
+                }
+            }
+        }
+        item(key = "scanHeader") {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Yakındaki kartlar", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        if (isScanning) "Taranıyor · ${nodes.size} kart" else "${nodes.size} kart bulundu",
+                        style = NumberStyle.merge(MaterialTheme.typography.bodySmall),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (isScanning) {
+                    OutlinedButton(onClick = { vm.stopScan() }) {
+                        ScanPulse(Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Durdur")
+                    }
+                } else {
+                    Button(onClick = startScan) {
+                        Icon(Icons.AutoMirrored.Outlined.BluetoothSearching, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Tara")
+                    }
+                }
+            }
+        }
+        if (permissionDenied) {
+            item(key = "perm") {
+                Text(
+                    "Bluetooth izni verilmedi. Kartları görmek için izin gerekiyor.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                )
+            }
+        }
+        if (nodes.isEmpty()) {
+            item(key = "empty") {
+                EmptyState(
+                    title = if (isScanning) "Kart aranıyor…" else "Yakında kart görünmüyor",
+                    body = if (isScanning) "Kartlar \"ESP-\" adıyla yayın yapar. Kartın açık ve 10–20 m içinde olduğundan emin ol."
+                    else "Taramayı başlat. Bağlandığın kart senin istasyonun olur: mesajların oradan kalkar, sana gelenler orada bekler.",
+                    stops = if (isScanning) null else listOf("Telefonun", "Bluetooth", "Kartın"),
+                    modifier = Modifier.fillMaxWidth().animateItem()
+                )
+            }
         } else {
-            permissionDenied = true
+            items(nodes, key = { it.address }) { d ->
+                val known = knownCards.firstOrNull { it.cardId == d.meshId }
+                val isCurrent = conn?.meshId == d.meshId
+                CardRow(
+                    d = d,
+                    place = known?.label,
+                    current = isCurrent,
+                    enabled = connectionState !is ConnectionState.Connecting && !isCurrent,
+                    // Bağlanmadan önce tarama durur: aynı anda tarama + bağlanma GATT 133 hatası yapabiliyor
+                    onClick = { vm.stopScan(); vm.connectToDevice(d) },
+                    modifier = Modifier.animateItem()
+                )
+            }
+        }
+        if (others.isNotEmpty()) {
+            item(key = "othersToggle") {
+                TextButton(onClick = { showOthers = !showOthers }, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Text(if (showOthers) "Diğer Bluetooth cihazlarını gizle" else "Diğer Bluetooth cihazları (${others.size})")
+                }
+            }
+            if (showOthers) {
+                items(others, key = { "o-" + it.address }) { d ->
+                    ListItem(
+                        headlineContent = { Text(d.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = { Text(d.address, style = CodeStyle.merge(MaterialTheme.typography.bodySmall)) },
+                        trailingContent = { SignalBars(d.rssi) },
+                        modifier = Modifier.animateItem()
+                    )
+                }
+            }
         }
     }
 
-    val onScanClick = {
-        if (isScanning) vm.stopScan() else permissionLauncher.launch(blePermissions)
+    if (showCardSettings && conn != null) {
+        CardSetupSheet(vm = vm, current = conn, isAdmin = isAdmin, onDismiss = { showCardSettings = false })
     }
+}
 
-    val shown = if (onlyNodes) devices.filter { it.isLoraNode } else devices
-
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-
-        if (connectionState is ConnectionState.Connected) {
-            val conn = connectionState as ConnectionState.Connected
-            val connectedMeshId = conn.meshId
-            val locStr = LocationUtil.format(conn.lat, conn.lon)
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+// Bağlı olduğum kart: istasyon tabelası. Kurulmamışsa ya da konumu yoksa açıkça uyarır,
+// çünkü konumsuz kart mesajları yönlü değil her yöne yayar.
+@Composable
+private fun StationCard(c: ConnectionState.Connected, onSettings: () -> Unit, onDisconnect: () -> Unit) {
+    val mc = MeshTheme.colors
+    val loc = LocationUtil.format(c.lat, c.lon)
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        shape = MaterialTheme.shapes.large,
+        tonalElevation = 1.dp,
+        shadowElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().background(mc.band).padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Bağlı Kart: ${shortName(connectedMeshId)}", fontWeight = FontWeight.Bold)
-                            Text(connectedMeshId, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                        }
-                        OutlinedButton(onClick = { vm.disconnectDevice() }) {
-                            Text("Kes")
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    if (!conn.claimed) {
+                Column(Modifier.weight(1f)) {
+                    Text("Bağlı olduğun istasyon", style = MaterialTheme.typography.labelMedium, color = mc.onBandMuted)
+                    Text(
+                        c.label ?: shortName(c.meshId),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = mc.onBand,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onDisconnect) { Icon(Icons.Outlined.LinkOff, contentDescription = "Bağlantıyı kes", tint = mc.onBand) }
+            }
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InfoLine("Kart", c.meshId, code = true)
+                InfoLine("Konum", loc ?: "ayarlanmamış")
+                InfoLine("Sanal menzil", if (c.rangeM > 0) "${c.rangeM} m" else "kapalı")
+                if (!c.claimed || loc == null) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .background(MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.shapes.small)
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            "Bu kart henüz kurulmamış. Kartı kuran kişi yer adını ve konumu girmeli.",
-                            fontSize = 12.sp, color = MaterialTheme.colorScheme.error
+                            if (!c.claimed) "Bu kart kurulmamış. Kartı kuran kişi yer adını ve konumu girmeli; o zamana kadar mesajlar her yöne yayılır."
+                            else "Kartın konumu yok: bu karta gelen mesajlar yönlü değil, her yöne yayılarak gelir.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                     }
-                    conn.label?.let { Text("Yer: $it", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
-                    Text(
-                        "Konum: ${locStr ?: "ayarlanmamış — mesajlar her yöne yayılır"}",
-                        fontSize = 12.sp, fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        "Sanal menzil: " + if (conn.rangeM > 0) "${conn.rangeM} m" else "kapalı",
-                        fontSize = 12.sp, fontFamily = FontFamily.Monospace
-                    )
-                    TextButton(onClick = { showCardSettings = true }) {
-                        Text(if (conn.claimed) "Kart Kur / Yönet" else "Kart Kur")
-                    }
                 }
-            }
-            if (showCardSettings) {
-                CardSetupDialog(
-                    vm = vm,
-                    current = conn,
-                    isAdmin = isAdmin,
-                    onDismiss = { showCardSettings = false }
-                )
-            }
-        } else if (connectionState is ConnectionState.Connecting) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 12.dp))
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Yakındaki cihazlar", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    if (isScanning) "Taranıyor…" else "${shown.size} cihaz",
-                    fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Button(
-                onClick = onScanClick,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isScanning) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
-                )
-            ) {
-                if (isScanning) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                Spacer(Modifier.height(4.dp))
+                FilledTonalButton(onClick = onSettings, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Durdur")
-                } else {
-                    Text("Tara")
-                }
-            }
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
-            FilterChip(
-                selected = onlyNodes,
-                onClick = { onlyNodes = !onlyNodes },
-                label = { Text("Sadece LoRa kartları") }
-            )
-        }
-
-        if (permissionDenied) {
-            Text(
-                "Bluetooth izni verilmedi. Cihazları görmek için izin vermelisin.",
-                color = MaterialTheme.colorScheme.error, fontSize = 14.sp, modifier = Modifier.padding(bottom = 8.dp)
-            )
-        }
-
-        if (shown.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (isScanning) "Cihaz aranıyor…" else "Taramak için “Tara”ya bas",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(shown, key = { it.address }) { device ->
-                    DeviceItem(
-                        d = device,
-                        onClick = {
-                            if (device.isLoraNode) {
-                                permissionLauncher.launch(blePermissions)
-                                vm.connectToDevice(device)
-                            }
-                        }
-                    )
+                    Text(if (c.claimed) "Kartı yönet" else "Kartı kur")
                 }
             }
         }
@@ -229,41 +273,78 @@ fun NetworksScreen(
 }
 
 @Composable
-fun DeviceItem(d: FoundDevice, onClick: () -> Unit = {}) {
-    Card(
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (d.isLoraNode) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant
-        ),
-        modifier = Modifier.clickable(onClick = onClick)
-    ) {
-        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun InfoLine(label: String, value: String, code: Boolean = false) {
+    Row {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(112.dp))
+        Text(value, style = (if (code) CodeStyle else NumberStyle).merge(MaterialTheme.typography.bodyMedium))
+    }
+}
+
+@Composable
+private fun ConnectingCard(onCancel: () -> Unit) {
+    OutlinedCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
+            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(d.displayName, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    if (d.isLoraNode) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "LoRa kartı", fontSize = 11.sp, color = Color.White,
-                            modifier = Modifier.background(MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Text(
-                    d.meshId?.let { "Mesh ID: $it" } ?: d.address,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Karta bağlanılıyor", style = MaterialTheme.typography.titleSmall)
+                Text("Kart 15 sn içinde cevap vermezse bağlantı kapanır", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Column(horizontalAlignment = Alignment.End) {
-                SignalBars(d.rssi)
-                Text("${d.rssi} dBm", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            TextButton(onClick = onCancel) { Text("Vazgeç") }
         }
     }
 }
+
+// Tarama sırasında yayılan halka (radar değil: "duyuyorum" işareti)
+@Composable
+private fun ScanPulse(modifier: Modifier = Modifier) {
+    val color = MaterialTheme.colorScheme.primary
+    val reduce = rememberReduceMotion()
+    val t = if (reduce) 0.5f else rememberInfiniteTransition(label = "pulse").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "pulseT"
+    ).value
+    Canvas(modifier) {
+        val r = size.minDimension / 2
+        drawCircle(color, radius = r * 0.28f, center = center)
+        drawCircle(color.copy(alpha = 1f - t), radius = r * (0.35f + 0.65f * t), center = center, style = Stroke(2.dp.toPx()))
+    }
+}
+
+@Composable
+private fun CardRow(d: FoundDevice, place: String?, current: Boolean, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    ListItem(
+        modifier = modifier.then(if (enabled) Modifier.clickableRow(onClick) else Modifier),
+        leadingContent = {
+            Box(
+                Modifier.size(40.dp).background(
+                    if (current) MeshTheme.colors.band else MaterialTheme.colorScheme.secondaryContainer, CircleShape
+                ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    d.meshId?.takeLast(2) ?: "?",
+                    style = CodeStyle.merge(MaterialTheme.typography.labelLarge),
+                    color = if (current) MeshTheme.colors.onBand else MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+        },
+        headlineContent = { Text(place ?: d.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingContent = {
+            Text(
+                (if (place != null) "${d.displayName} · " else "") + if (current) "bağlısın" else "bağlanmak için dokun",
+                style = MaterialTheme.typography.bodySmall
+            )
+        },
+        trailingContent = {
+            Column(horizontalAlignment = Alignment.End) {
+                SignalBars(d.rssi)
+                Text("${d.rssi} dBm", style = NumberStyle.merge(MaterialTheme.typography.labelSmall), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    )
+}
+
+private fun Modifier.clickableRow(onClick: () -> Unit) = this.clickable(onClick = onClick)
 
 @Composable
 fun SignalBars(rssi: Int) {
@@ -274,31 +355,27 @@ fun SignalBars(rssi: Int) {
         rssi >= -90 -> 1
         else -> 0
     }
+    val on = MaterialTheme.colorScheme.primary
+    val off = MaterialTheme.colorScheme.outlineVariant
     Row(
         modifier = Modifier.semantics { contentDescription = "Sinyal gücü $rssi dBm" },
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         for (i in 1..4) {
-            Box(
-                Modifier.width(5.dp).height((5 * i).dp)
-                    .background(
-                        if (i <= level) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
-                        RoundedCornerShape(1.dp)
-                    )
-            )
+            Box(Modifier.width(4.dp).height((4 + 3 * i).dp).background(if (i <= level) on else off, RoundedCornerShape(1.dp)))
         }
     }
 }
-
 
 // "Kart Kur": kartın yer adı, konumu ve menzili sadece kartı kuran kişi (yönetici) tarafından
 // değiştirilebilir. Üç durum var:
 //   1) Kart kurulmamış: kartın ekranındaki 6 haneli kod + yeni şifre ile kur (kartın yanında olmak gerekir)
 //   2) Kurulu, giriş yok: yönetici şifresiyle giriş
 //   3) Giriş yapıldı: yer adı, konum, menzil, şifre değiştirme
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CardSetupDialog(
+fun CardSetupSheet(
     vm: NetworksViewModel,
     current: ConnectionState.Connected,
     isAdmin: Boolean,
@@ -322,19 +399,23 @@ fun CardSetupDialog(
     }
 
     val title = when {
-        !current.claimed -> "Kartı Kur — ${shortName(current.meshId)}"
-        !isAdmin -> "Yönetici Girişi — ${shortName(current.meshId)}"
-        else -> "Kart Ayarları — ${shortName(current.meshId)}"
+        !current.claimed -> "Kartı kur"
+        !isAdmin -> "Yönetici girişi"
+        else -> "Kart ayarları"
     }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(title) },
-        text = {
+    ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = sheetState) {
             Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 24.dp).imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Text(title, style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    (current.label ?: shortName(current.meshId)) + " · " + current.meshId,
+                    style = CodeStyle.merge(MaterialTheme.typography.bodySmall),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 when {
                     !current.claimed -> ClaimStep(busy) { code, pw -> run({ vm.claimCard(code, pw) }) }
                     !isAdmin -> LoginStep(busy) { pw -> run({ vm.adminLogin(pw) }) }
@@ -356,14 +437,13 @@ fun CardSetupDialog(
                         }
                     )
                 }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
-                info?.let { Text(it, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp) }
+                AnimatedVisibility(busy, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+                info?.let { Text(it, color = MeshTheme.colors.delivered, style = MaterialTheme.typography.bodyMedium) }
             }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Kapat") } }
-    )
+    }
 }
 
 private const val MIN_PASSWORD = 6
@@ -391,7 +471,7 @@ private fun ClaimStep(busy: Boolean, onClaim: (code: String, password: String) -
     Text(
         "Kartın ekranında \"KURULUM KODU\" ile 6 haneli bir kod yazıyor. Kodu ve bu kart için " +
             "bir yönetici şifresi gir. Bundan sonra yer adı, konum ve menzili sadece bu şifreyi bilen değiştirebilir.",
-        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     OutlinedTextField(
         value = code,
@@ -403,15 +483,15 @@ private fun ClaimStep(busy: Boolean, onClaim: (code: String, password: String) -
     )
     PasswordField(pw, { pw = it }, "Yeni yönetici şifresi (en az $MIN_PASSWORD karakter)")
     PasswordField(pw2, { pw2 = it }, "Şifre (tekrar)", isError = mismatch)
-    if (mismatch) Text("Şifreler aynı değil", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+    if (mismatch) Text("Şifreler aynı değil", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     Button(
         onClick = { onClaim(code, pw) },
         enabled = !busy && code.length == 6 && pw.length >= MIN_PASSWORD && pw == pw2,
-        modifier = Modifier.fillMaxWidth()
-    ) { Text("Kartı Kur") }
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+    ) { Text("Kartı kur") }
     Text(
         "Şifre unutulursa kartın BOOT düğmesine 5 saniye basılı tutun: şifre silinir ve kart yeniden kurulabilir.",
-        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 }
 
@@ -420,17 +500,17 @@ private fun LoginStep(busy: Boolean, onLogin: (password: String) -> Unit) {
     var pw by remember { mutableStateOf("") }
     Text(
         "Bu kart kurulmuş. Yer adını, konumu ya da menzili değiştirmek için kartı kuran kişinin şifresi gerekir.",
-        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     PasswordField(pw, { pw = it }, "Yönetici şifresi")
     Button(
         onClick = { onLogin(pw) },
         enabled = !busy && pw.isNotEmpty(),
         modifier = Modifier.fillMaxWidth()
-    ) { Text("Giriş Yap") }
+    ) { Text("Giriş yap") }
     Text(
         "Şifre telefondan karta düz yazı olarak gitmez. 5 yanlış denemede kart 5 dakika kilitlenir.",
-        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 }
 
@@ -478,7 +558,7 @@ private fun AdminSettings(
     Text(
         "Yer adı ve konum kimlikle paylaşılır: yer adı insanlara kartın nerede olduğunu söyler, " +
             "konum mesajları bu karta doğru yönlendirir. Kartlar sabit durduğu için bir kez ayarlamak yeterli.",
-        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     OutlinedTextField(
         value = labelInput,
@@ -525,7 +605,7 @@ private fun AdminSettings(
         onClick = { onSave(labelInput.trim().ifEmpty { null }, parsed?.first, parsed?.second, range ?: 0) },
         enabled = !busy && !locInvalid && !rangeInvalid && !locating,
         modifier = Modifier.fillMaxWidth()
-    ) { Text("Karta Kaydet") }
+    ) { Text("Karta kaydet") }
 
     TextButton(onClick = { showPw = !showPw }) {
         Text(if (showPw) "Şifre değiştirmeyi gizle" else "Yönetici şifresini değiştir")
@@ -538,6 +618,6 @@ private fun AdminSettings(
             onClick = { onChangePassword(pw); pw = ""; pw2 = "" },
             enabled = !busy && pw.length >= MIN_PASSWORD && pw == pw2,
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Şifreyi Değiştir") }
+        ) { Text("Şifreyi değiştir") }
     }
 }

@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRa Mesh · Malatya 600 Kart Simülasyonu</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #141a22;
+    --panel2: #1b222c;
+    --line: #2a3340;
+    --text: #e8edf3;
+    --muted: #93a0b0;
+    --blue: #4c7dff;
+    --orange: #ff9f43;
+    --green: #3ddc97;
+    --amber: #f5b841;
+    --purple: #b388ff;
+    --red: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    overflow: hidden; }
+  #app { display: grid; grid-template-columns: 1fr clamp(300px, 30vw, 420px); grid-template-rows: 100vh; height: 100vh; }
+  #mapwrap { position: relative; min-width: 0; overflow: hidden; }
+  canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+  @media (max-height: 760px) { .legend { display: none; } #phaseBox { min-height: 0; } }
+  #side { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; height: 100vh;
+    padding: 22px 22px 16px; gap: 16px; overflow: hidden; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--blue); box-shadow: 0 0 12px var(--blue); }
+  .brand h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  #phaseBox { background: var(--panel2); border: 1px solid var(--line); border-radius: 14px; padding: 16px; min-height: 132px; }
+  #phaseTitle { font-size: 20px; font-weight: 700; line-height: 1.25; }
+  #phaseDesc { color: #c3ccd7; font-size: 15px; line-height: 1.45; margin-top: 8px; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .stat .v { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .stat .l { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  .stat.wide { grid-column: span 2; }
+  .bar { height: 10px; border-radius: 6px; background: #252e3a; overflow: hidden; margin-top: 10px; position: relative; }
+  .bar > i { display: block; height: 100%; background: var(--blue); border-radius: 6px; transition: width .25s; }
+  .cmp { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+  .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: 12.5px; color: #c3ccd7; }
+  .legend span { display: flex; align-items: center; gap: 7px; }
+  .legend b { width: 11px; height: 11px; border-radius: 50%; display: inline-block; flex: none; }
+  .legend b.ring { background: transparent; border: 2px solid #8a96a6; }
+  #phases { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; min-height: 0; }
+  .ph { text-align: left; background: transparent; border: 1px solid transparent; color: var(--muted); padding: 7px 10px;
+    border-radius: 9px; font-size: 13px; cursor: pointer; font-family: inherit; }
+  .ph:hover { background: var(--panel2); color: var(--text); }
+  .ph.on { background: rgba(76,125,255,.14); border-color: rgba(76,125,255,.45); color: var(--text); }
+  .ph.done { color: #c3ccd7; }
+  #controls { display: flex; align-items: center; gap: 8px; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; height: 38px;
+    min-width: 38px; padding: 0 12px; font-size: 14px; cursor: pointer; font-family: inherit; }
+  .btn:hover { border-color: #3d4a5c; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; min-width: 92px; }
+  .btn.sel { border-color: var(--blue); color: #fff; background: rgba(76,125,255,.18); }
+  #timeline { height: 6px; background: #252e3a; border-radius: 4px; position: relative; cursor: pointer; }
+  #timeline > i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--blue); border-radius: 4px; }
+  #timeline > s { position: absolute; top: -3px; width: 2px; height: 12px; background: #56637a; }
+  .keys { font-size: 11.5px; color: #6f7b8c; }
+  #overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(13,17,23,.72); backdrop-filter: blur(2px); transition: opacity .35s; }
+  #overlay.hide { opacity: 0; pointer-events: none; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 34px 40px; max-width: 620px; }
+  .card h2 { margin: 0 0 8px; font-size: 30px; }
+  .card p { color: #c3ccd7; font-size: 16px; line-height: 1.55; margin: 0 0 18px; }
+  .facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 24px; }
+  .facts div { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .facts b { display: block; font-size: 22px; }
+  .facts span { font-size: 12px; color: var(--muted); }
+  .card .btn.primary { height: 48px; font-size: 17px; padding: 0 26px; }
+  #clock { position: absolute; left: 18px; bottom: 16px; font-size: 13px; color: var(--muted);
+    font-variant-numeric: tabular-nums; background: rgba(20,26,34,.8); border: 1px solid var(--line);
+    padding: 6px 10px; border-radius: 9px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="mapwrap">
+    <canvas id="map"></canvas>
+    <div id="clock">t = 0,0 sn</div>
+    <div id="overlay">
+      <div class="card">
+        <h2>Malatya'da 600 kartlık LoRa ağı</h2>
+        <p>Her nokta bir LoRa kartı. Burada çalışan, kartlara yüklediğimiz firmware'in kendisi: her kartın kararı
+          (aktar, sus, onayla) gerçek koddan geliyor. Mesaj yalnızca hedefe yaklaşan kartlarla ilerliyor;
+          geri kalan şehir sessiz kalıyor.</p>
+        <div class="facts">
+          <div><b id="fN">600</b><span>kart</span></div>
+          <div><b>SF8</b><span>433 MHz, 125 kHz</span></div>
+          <div><b id="fR">750 m</b><span>kart menzili</span></div>
+          <div><b>~12 km</b><span>şehir boyu</span></div>
+        </div>
+        <button class="btn primary" id="startBtn">Simülasyonu başlat ▶</button>
+      </div>
+    </div>
+  </div>
+  <div id="side">
+    <div>
+      <div class="brand"><div class="dot"></div><h1>LoRa Mesh · Yönlü yayılım</h1></div>
+      <div class="sub">Malatya · <span id="nCount">600</span> kart · gerçek firmware ile simülasyon</div>
+    </div>
+    <div id="phaseBox">
+      <div id="phaseTitle">Hazır</div>
+      <div id="phaseDesc">Başlatmak için ▶ düğmesine ya da boşluk tuşuna bas.</div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="v" id="sTx">0</div><div class="l">bu adımda yayın</div></div>
+      <div class="stat"><div class="v" id="sHop">0</div><div class="l">aktaran kart (atlama)</div></div>
+      <div class="stat"><div class="v" id="sSil">0</div><div class="l">karar verip susan kart</div></div>
+      <div class="stat"><div class="v" id="sTime">–</div><div class="l">teslim süresi</div></div>
+      <div class="stat wide">
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <div><span class="v" id="sSave" style="font-size:24px;font-weight:700">–</span>
+            <span class="l" style="font-size:12.5px;color:var(--muted)"> daha az yayın</span></div>
+          <div class="l" style="font-size:12.5px;color:var(--muted)">kör taşkına göre</div>
+        </div>
+        <div class="bar"><i id="sBar" style="width:0%"></i></div>
+        <div class="cmp"><span>Bizim yöntem: <b id="sOurs" style="color:var(--text)">0</b> yayın</span>
+          <span>Herkes yaysaydı: <b id="sFlood" style="color:var(--text)">600</b></span></div>
+      </div>
+    </div>
+    <div class="legend">
+      <span><b style="background:var(--blue)"></b>Mesajı aktaran kart</span>
+      <span><b style="background:var(--green)"></b>Onay (geri dönüş)</span>
+      <span><b style="background:var(--orange)"></b>Şeritli yedek taşkın</span>
+      <span><b style="background:var(--amber)"></b>Kartta saklandı</span>
+      <span><b style="background:var(--purple)"></b>Taşınma bildirimi</span>
+      <span><b class="ring"></b>Duydu ama sustu</span>
+    </div>
+    <div id="phases"></div>
+    <div id="timeline"><i id="tlFill"></i></div>
+    <div id="controls">
+      <button class="btn primary" id="playBtn">▶ Oynat</button>
+      <button class="btn" id="restartBtn" title="Baştan (R)">↺</button>
+      <button class="btn spd" data-s="0.5">0.5×</button>
+      <button class="btn spd sel" data-s="1">1×</button>
+      <button class="btn spd" data-s="2">2×</button>
+      <button class="btn spd" data-s="4">4×</button>
+    </div>
+    <div class="keys">Boşluk: oynat/durdur · ← →: adımlar · R: baştan · F: tam ekran</div>
+  </div>
+</div>
+
+<script id="data" type="application/json">/*DATA*/</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById('data').textContent);
+  const N = D.xy.length, RANGE = D.range;
+  const COLORS = { msg: '#4c7dff', flood: '#ff9f43', ack: '#3ddc97', stored: '#f5b841', moved: '#b388ff', hop: '#cfd6e0', dir: '#4dd0e1' };
+  document.getElementById('nCount').textContent = N;
+  document.getElementById('fN').textContent = N;
+  document.getElementById('fR').textContent = RANGE + ' m';
+  document.getElementById('sFlood').textContent = N;
+
+  // ---- Zaman sıkıştırma: boş beklemeler en fazla 1,2 sn sürsün
+  const MAXGAP = 1.2;
+  const evs = D.ev;                      // [t, kind, node, a, b, c, d] sıralı
+  let prevT = evs.length ? evs[0][0] : 0, ct = 0;
+  const cts = new Float64Array(evs.length);
+  for (let i = 0; i < evs.length; i++) {
+    const dt = evs[i][0] - prevT;
+    ct += Math.min(dt, MAXGAP);
+    cts[i] = ct; prevT = evs[i][0];
+  }
+  const T_END = ct + 2;
+
+  // ---- Adımlar
+  const phases = [];
+  for (let i = 0; i < evs.length; i++) if (evs[i][1] === 'phase') phases.push({ i, ct: cts[i], t: evs[i][0], title: evs[i][3], desc: evs[i][4], ids: new Set(evs[i][5] || []) });
+  phases.forEach((p, k) => { p.endI = k + 1 < phases.length ? phases[k + 1].i : evs.length; p.endCt = k + 1 < phases.length ? phases[k + 1].ct : T_END; });
+  const phList = document.getElementById('phases');
+  phases.forEach((p, k) => {
+    const b = document.createElement('button');
+    b.className = 'ph'; b.textContent = p.title;
+    b.onclick = () => { seek(p.ct - 0.01); play(true); };
+    phList.appendChild(b); p.btn = b;
+  });
+  const tl = document.getElementById('timeline');
+  phases.forEach(p => { const s = document.createElement('s'); s.style.left = (p.ct / T_END * 100) + '%'; tl.appendChild(s); });
+
+  // ---- Harita dönüşümü
+  const cv = document.getElementById('map'), g = cv.getContext('2d');
+  let W = 0, H = 0, dpr = 1, sc = 1, ox = 0, oy = 0;
+  const xs = D.poly.map(p => p[0]), ys = D.poly.map(p => p[1]);
+  const bx0 = Math.min(...xs), bx1 = Math.max(...xs), by0 = Math.min(...ys), by1 = Math.max(...ys);
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    const r = cv.getBoundingClientRect(); W = r.width; H = r.height;
+    cv.width = W * dpr; cv.height = H * dpr;
+    const pad = 60;
+    sc = Math.min((W - 2 * pad) / (bx1 - bx0), (H - 2 * pad) / (by1 - by0));
+    ox = W / 2 - sc * (bx0 + bx1) / 2; oy = H / 2 + sc * (by0 + by1) / 2;
+    buildBase();
+  }
+  const X = x => ox + x * sc, Y = y => oy - y * sc;
+
+  // ---- Sabit katman: şehir alanı ve kartlar
+  let base = null;
+  function buildBase() {
+    base = document.createElement('canvas'); base.width = cv.width; base.height = cv.height;
+    const b = base.getContext('2d'); b.scale(dpr, dpr);
+    const grd = b.createRadialGradient(W / 2, H / 2, 50, W / 2, H / 2, Math.max(W, H) * .7);
+    grd.addColorStop(0, '#111823'); grd.addColorStop(1, '#0b0f15');
+    b.fillStyle = grd; b.fillRect(0, 0, W, H);
+    b.beginPath(); D.poly.forEach((p, i) => i ? b.lineTo(X(p[0]), Y(p[1])) : b.moveTo(X(p[0]), Y(p[1]))); b.closePath();
+    b.fillStyle = '#151d28'; b.fill(); b.strokeStyle = '#2b3646'; b.lineWidth = 1.5; b.stroke();
+    b.fillStyle = '#56637a'; b.font = '600 13px -apple-system, Segoe UI, Roboto, sans-serif';
+    b.textAlign = 'left'; b.fillText('YEŞİLYURT YÖNÜ', X(bx0) + 10, Y(by0) + 24);
+    b.textAlign = 'right'; b.fillText('BATTALGAZİ YÖNÜ', X(bx1) - 10, Y(by1) - 12);
+    b.textAlign = 'center'; b.fillText('MERKEZ', X(0), Y(0) + 26);
+    // ölçek: 1 km
+    const sx = 24, sy = H - 56, L = 1000 * sc;
+    b.strokeStyle = '#8a96a6'; b.lineWidth = 2; b.beginPath(); b.moveTo(sx, sy); b.lineTo(sx + L, sy);
+    b.moveTo(sx, sy - 5); b.lineTo(sx, sy + 5); b.moveTo(sx + L, sy - 5); b.lineTo(sx + L, sy + 5); b.stroke();
+    b.fillStyle = '#8a96a6'; b.textAlign = 'left'; b.font = '12px -apple-system, Segoe UI, Roboto, sans-serif';
+    b.fillText('1 km', sx + L + 8, sy + 4);
+    // kuzey
+    b.textAlign = 'center'; b.fillText('K', W - 30, 34);
+    b.beginPath(); b.moveTo(W - 30, 40); b.lineTo(W - 36, 56); b.lineTo(W - 24, 56); b.closePath(); b.fill();
+    // kartlar
+    b.fillStyle = '#4a5566';
+    for (const [x, y] of D.xy) { b.beginPath(); b.arc(X(x), Y(y), 2.3, 0, 7); b.fill(); }
+  }
+
+  // ---- Oynatma durumu
+  let cur = 0, playing = false, speed = 1, last = 0, started = false;
+  function seek(t) { cur = Math.max(0, Math.min(T_END, t)); }
+  function play(on) {
+    playing = on; started = true;
+    document.getElementById('overlay').classList.add('hide');
+    document.getElementById('playBtn').textContent = on ? '❚❚ Durdur' : '▶ Oynat';
+    if (on && cur >= T_END - 0.01) cur = 0;
+  }
+  function lowerBound(t) { let lo = 0, hi = evs.length; while (lo < hi) { const m = (lo + hi) >> 1; if (cts[m] <= t) lo = m + 1; else hi = m; } return lo; }
+
+  function txColor(e) {
+    const type = e[3], mode = e[4];
+    if (type === 'KOR') return '#ff6b6b';
+    if (type === 'ATLAMA-ONAY') return COLORS.hop;
+    if (type === 'ONAY') return COLORS.ack;
+    if (type === 'SAKLANDI') return COLORS.stored;
+    if (type === 'TASINDI' || type === 'TASINMA-ONAY') return COLORS.moved;
+    if (type.startsWith('REHBER') || type === 'TANISMA') return COLORS.dir;
+    return mode === 'tasma' ? COLORS.flood : COLORS.msg;
+  }
+
+  function draw() {
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.drawImage(base, 0, 0, W, H);
+    const endI = lowerBound(cur);
+    const ph = (() => { let p = null; for (const q of phases) if (q.ct <= cur) p = q; return p; })();
+    const phStart = ph ? ph.i : 0;
+
+    // Bu adımın kalıcı izleri: susanlar, hat, telefonlar
+    const silent = new Set(), relays = new Map();
+    const segMsg = [], segAck = [], segKor = [];
+    const lastTx = new Map();          // msgid|type -> [{n, hop}]
+    let txCount = 0, sendT = null, delivT = null;
+    for (let i = phStart; i < endI; i++) {
+      const e = evs[i];
+      if (e[1] === 'sil' || e[1] === 'can') silent.add(e[2]);
+      else if (e[1] === 'tx') {
+        if (ph && ph.ids.size && !ph.ids.has(e[5])) continue;   // başka mesajın sarkan yayını
+        txCount++;
+        if (e[3] !== 'ATLAMA-ONAY') relays.set(e[2], txColor(e));
+        if (e[3] === 'MESAJ' || e[3] === 'ONAY' || e[3] === 'SAKLANDI' || e[3] === 'KOR') {
+          const key = e[5] + '|' + e[3] + '|' + e[4];
+          const list = lastTx.get(key) || [];
+          // Bu yayını tetikleyen kart: menzil içinde, bir atlama önce aynı paketi yayan en yakın kart
+          let par = -1, best = 1e18;
+          const [x, y] = D.xy[e[2]];
+          for (const q of list) {
+            if (q.hop !== e[7] - 1 || q.n === e[2]) continue;
+            const [qx, qy] = D.xy[q.n], d = (qx - x) ** 2 + (qy - y) ** 2;
+            if (d <= RANGE * RANGE * 1.01 && d < best) { best = d; par = q.n; }
+          }
+          if (par >= 0) (e[3] === 'MESAJ' ? segMsg : e[3] === 'KOR' ? segKor : segAck).push([par, e[2], e[4] === 'tasma']);
+          list.push({ n: e[2], hop: e[7] }); lastTx.set(key, list);
+        }
+      } else if (e[1] === 'send') sendT = e[0];
+      else if (e[1] === 'deliver') delivT = e[0];
+    }
+    for (const n of relays.keys()) silent.delete(n);
+    // susanlar
+    g.lineWidth = 1.2; g.strokeStyle = 'rgba(160,172,188,.55)';
+    for (const n of silent) { const [x, y] = D.xy[n]; g.beginPath(); g.arc(X(x), Y(y), 4.2, 0, 7); g.stroke(); }
+    // hatlar
+    const segs = (arr, col, w) => {
+      g.lineCap = 'round';
+      for (const [a, b, fl] of arr) {
+        const [ax, ay] = D.xy[a], [bx, by] = D.xy[b];
+        g.strokeStyle = fl && col === COLORS.msg ? COLORS.flood : col; g.lineWidth = fl ? w * .6 : w;
+        g.beginPath(); g.moveTo(X(ax), Y(ay)); g.lineTo(X(bx), Y(by)); g.stroke();
+      }
+    };
+    g.globalAlpha = .35; segs(segKor, '#ff6b6b', 1.2);
+    g.globalAlpha = .7; segs(segAck, COLORS.ack, 2.4);
+    g.globalAlpha = .95; segs(segMsg, COLORS.msg, 3.4); g.globalAlpha = 1;
+    // aktaranlar (istasyon)
+    for (const [n, col] of relays) {
+      const [x, y] = D.xy[n];
+      g.fillStyle = '#0d1117'; g.beginPath(); g.arc(X(x), Y(y), 5.2, 0, 7); g.fill();
+      g.strokeStyle = col; g.lineWidth = 2.4; g.beginPath(); g.arc(X(x), Y(y), 5.2, 0, 7); g.stroke();
+    }
+
+    // Canlı yayın halkaları (son 0,9 sn)
+    const LIFE = 0.9;
+    for (let i = lowerBound(cur - LIFE); i < endI; i++) {
+      const e = evs[i]; if (e[1] !== 'tx') continue;
+      const age = (cur - cts[i]) / LIFE; if (age < 0 || age > 1) continue;
+      const [x, y] = D.xy[e[2]], col = txColor(e);
+      const small = e[3] === 'ATLAMA-ONAY';
+      const r = (small ? 0.35 : 1) * RANGE * sc * (0.15 + 0.85 * Math.pow(age, .6));
+      g.globalAlpha = (1 - age) * (small ? .5 : .85);
+      g.strokeStyle = col; g.lineWidth = small ? 1.2 : 2.2;
+      g.beginPath(); g.arc(X(x), Y(y), r, 0, 7); g.stroke();
+      g.globalAlpha = (1 - age) * .12; g.fillStyle = col; g.fill();
+      g.globalAlpha = 1 - age * .7; g.fillStyle = col;
+      g.shadowColor = col; g.shadowBlur = 14; g.beginPath(); g.arc(X(x), Y(y), small ? 3.5 : 6.5, 0, 7); g.fill(); g.shadowBlur = 0;
+      g.globalAlpha = 1;
+    }
+
+    // Telefonlar (kim hangi karta bağlı)
+    const phones = new Map(), oldCards = new Map();
+    for (let i = 0; i < endI; i++) { const e = evs[i]; if (e[1] === 'phone') { for (const [k, v] of phones) if (v === e[3] && k !== e[2]) { phones.delete(k); oldCards.set(k, v); } oldCards.delete(e[2]); phones.set(e[2], e[3]); } }
+    g.font = '600 12px -apple-system, Segoe UI, Roboto, sans-serif'; g.textAlign = 'left';
+    for (const [n, name] of oldCards) {
+      if (phones.has(n)) continue;
+      const [x, y] = D.xy[n], px = X(x), py = Y(y), label = name + ' · eski kart';
+      g.strokeStyle = '#b388ff'; g.lineWidth = 1.5; g.setLineDash([3, 3]); g.beginPath(); g.arc(px, py, 7, 0, 7); g.stroke(); g.setLineDash([]);
+      const w = g.measureText(label).width + 16, lx = px + 10 + w > W - 6 ? px - 10 - w : px + 10;
+      g.fillStyle = 'rgba(20,26,34,.85)'; g.strokeStyle = 'rgba(179,136,255,.6)'; g.lineWidth = 1;
+      roundRect(lx, py + 4, w, 20, 10); g.fill(); g.stroke();
+      g.fillStyle = '#cdb6ff'; g.fillText(label, lx + 8, py + 18);
+    }
+    g.font = '600 13px -apple-system, Segoe UI, Roboto, sans-serif'; g.textAlign = 'left';
+    for (const [n, name] of phones) {
+      const [x, y] = D.xy[n], px = X(x), py = Y(y);
+      g.fillStyle = '#fff'; g.beginPath(); g.arc(px, py, 4.5, 0, 7); g.fill();
+      const w = g.measureText(name).width + 18, lx = px + 9 + w > W - 6 ? px - 9 - w : px + 9;
+      g.fillStyle = 'rgba(20,26,34,.92)'; g.strokeStyle = '#3d4a5c'; g.lineWidth = 1;
+      roundRect(lx, py - 24, w, 22, 11); g.fill(); g.stroke();
+      g.fillStyle = '#e8edf3'; g.fillText(name, lx + 9, py - 9);
+    }
+
+    // Olay balonları (2,6 sn)
+    const BL = 2.6;
+    for (let i = Math.max(phStart, lowerBound(cur - BL)); i < endI; i++) {
+      const e = evs[i]; const age = (cur - cts[i]) / BL; if (age < 0 || age > 1) continue;
+      let text = null, col = '#fff';
+      if (e[1] === 'send') { text = '→ ' + e[4] + ' yazdı'; col = COLORS.msg; }
+      else if (e[1] === 'deliver') { text = '✓ ' + e[4] + ' aldı'; col = COLORS.ack; }
+      else if (e[1] === 'ack') { text = '✓✓ Onay ' + e[4] + "'e döndü"; col = COLORS.ack; }
+      else if (e[1] === 'stored') { text = '⏸ ' + e[4] + ' için kartta saklandı'; col = COLORS.stored; }
+      else if (e[1] === 'moved') { text = '↪ Eski kart: ' + e[3] + ' taşındı'; col = COLORS.moved; }
+      else if (e[1] === 'note' && /yonlendiriliyor/.test(e[3])) { text = '↪ Yeni karta yönlendiriliyor'; col = COLORS.moved; }
+      if (!text || e[2] < 0) continue;
+      const [x, y] = D.xy[e[2]], px = X(x), py = Y(y) + 14 + age * -8;
+      g.globalAlpha = age < .85 ? 1 : (1 - age) / .15;
+      g.font = '700 14px -apple-system, Segoe UI, Roboto, sans-serif';
+      const w = g.measureText(text).width + 22;
+      const bx = Math.min(Math.max(px - w / 2, 8), W - w - 8);
+      g.fillStyle = col; roundRect(bx, py + 6, w, 28, 14); g.fill();
+      g.fillStyle = '#0d1117'; g.textAlign = 'left'; g.fillText(text, bx + 11, py + 25);
+      g.globalAlpha = 1;
+    }
+
+    // Panel
+    if (ph) {
+      setText('phaseTitle', ph.title); setText('phaseDesc', ph.desc);
+      phases.forEach(p => { p.btn.classList.toggle('on', p === ph); p.btn.classList.toggle('done', p.ct < ph.ct); });
+      if (lastPh !== ph) { lastPh = ph; ph.btn.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+    }
+    setText('sTx', txCount); setText('sHop', relays.size); setText('sSil', silent.size);
+    setText('sTime', sendT !== null && delivT !== null && delivT >= sendT ? (delivT - sendT).toFixed(1).replace('.', ',') + ' sn' : (sendT !== null ? '…' : '–'));
+    setText('sOurs', txCount);
+    const isKor = ph && ph.ids.has('KOR');
+    const save = txCount && !isKor ? Math.max(0, 1 - txCount / N) : null;
+    setText('sSave', save === null ? '–' : '%' + Math.floor(save * 100));
+    document.getElementById('sBar').style.width = (Math.min(1, txCount / N) * 100) + '%';
+    document.getElementById('tlFill').style.width = (cur / T_END * 100) + '%';
+    const realT = endI > 0 ? evs[endI - 1][0] : 0;
+    setText('clock', 'simülasyon zamanı ' + realT.toFixed(1).replace('.', ',') + ' sn');
+  }
+  let lastPh = null;
+  const txtCache = {};
+  function setText(id, v) { v = String(v); if (txtCache[id] !== v) { txtCache[id] = v; document.getElementById(id).textContent = v; } }
+  function roundRect(x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+
+  function frame(ts) {
+    const dt = last ? Math.min(0.25, (ts - last) / 1000) : 0; last = ts;
+    if (playing) { cur += dt * speed; if (cur >= T_END) { cur = T_END; play(false); } }
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---- Kontroller
+  document.getElementById('startBtn').onclick = () => play(true);
+  document.getElementById('playBtn').onclick = () => play(!playing);
+  document.getElementById('restartBtn').onclick = () => { seek(0); play(true); };
+  document.querySelectorAll('.spd').forEach(b => b.onclick = () => {
+    speed = +b.dataset.s; document.querySelectorAll('.spd').forEach(x => x.classList.toggle('sel', x === b));
+  });
+  tl.onclick = e => { const r = tl.getBoundingClientRect(); seek((e.clientX - r.left) / r.width * T_END); if (!started) play(false); };
+  function phaseIndex() { let k = -1; phases.forEach((p, i) => { if (p.ct <= cur + 0.02) k = i; }); return k; }
+  window.addEventListener('keydown', e => {
+    if (e.code === 'Space') { e.preventDefault(); play(!playing); }
+    else if (e.code === 'ArrowRight') { const k = phaseIndex(); if (k + 1 < phases.length) { seek(phases[k + 1].ct - 0.01); play(true); } }
+    else if (e.code === 'ArrowLeft') { const k = phaseIndex(); const p = phases[Math.max(0, (cur - (phases[k]?.ct ?? 0) < 1.5 ? k - 1 : k))]; if (p) { seek(p.ct - 0.01); play(true); } }
+    else if (e.key === 'r' || e.key === 'R') { seek(0); play(true); }
+    else if (e.key === 'f' || e.key === 'F') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+    else if (['1', '2', '3', '4'].includes(e.key)) document.querySelectorAll('.spd')[+e.key - 1].click();
+  });
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

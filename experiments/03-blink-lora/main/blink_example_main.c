@@ -15,16 +15,24 @@
      - Paketi duyan kart: "hedefe benim uzaklığım, son yayanınkinden kısa mı?"
          evet -> yaklaşıyorum: aktarırım. Ne kadar yakınsam o kadar KISA beklerim.
          hayır -> uzaklaşıyorum: susarım.
+     - İlk yayında aday yalnız "birbirini duyan" alandaki kartlardır: yayandan hedef yönünde
+       R/2 ilerideki nokta merkezli, R/2 yarıçaplı daire (R = duyulan komşulardan tahmin edilen
+       menzil; bilinmiyorsa ±30° dilim). Birbirini duymayan iki aday ikisi birden aktarıp yolu
+       çoğaltmasın diye. Alan boşsa yeniden yayında (TEKRAR) yaklaşan herkes aday olur.
      - Beklerken aynı paketi hedefe benden daha yakın bir kartın yaydığını duyarsam
        kendi kopyamı iptal ederim (susturma). Böylece her adımda pratikte tek kart konuşur.
-     - Örtük onay: paketi yayan kart, bir sonraki kartın aynı paketi yaydığını duyar.
-       Duymazsa paketi en fazla HOP_RETRIES kez yeniden yayar (atlama başına güvenilirlik).
-       Son kart (hedef) aktarmadığı için yerine kısa bir HOPACK paketi yollar.
+     - Örtük onay: paketi yayan kart, bir sonraki kartın aynı paketi yaydığını (ya da aynı paketi
+       hedefe kendisinden yakın bir kartın yaydığını) duyar. Duymazsa paketi en fazla HOP_RETRIES
+       kez yeniden yayar. Son kart (hedef) aktarmadığı için yerine kısa bir HOPACK yollar; paketin
+       yayandan ileride bir kopyasını duymuş kart da yeniden yayına HOPACK verebilir.
+     - Boşluk: hedefe yakın komşusu olmayan kart (yeniden yayınlar da sonuçsuz) paketi KENDİSİ
+       şeritli taşkına çevirir; taşkın engelin etrafından dolanır.
      - Gönderen kart cevap (ACK/STORED) alamazsa mesajı BİR KEZ taşkınla yeniden yollar.
        Bu taşkın kaynak ile hedef arasındaki ŞERİTLE sınırlıdır (elips): şehrin
        öbür ucundaki kartlar karışmaz. Bekleme süresi hedefe olan mesafeye göre hesaplanır.
      - Konumu bilinmeyen hedefe sınırlı atlamalı (FLOOD_MAX_HOPS) taşkınla gidilir.
      - Taşkında da aynı kopyayı FLOOD_SUPPRESS_COUNT kez duyan kart kendi kopyasını iptal eder.
+     - Bu kurallar tools/meshsim simülatöründe (aynı kod, sanal radyo) ölçülerek seçildi.
 
    Radyo payı:
      - SF8 (SF9'a göre paketler havada ~%45 daha kısa kalır; yoğun ağda daha verimli).
@@ -45,17 +53,40 @@
    Masa testi: kartlar yan yanayken herkes herkesi duyar. SETRANGE ile "sanal menzil" verilirse,
    konuma göre bu mesafeden uzaktaki karttan gelen paketler duyulmamış sayılır.
 
+   Kart kurulumu (yönetici): ilk açılışta ekranda 6 haneli KURULUM KODU görünür. Kodu bilen
+   telefon kartı kurar ve yönetici şifresini belirler (kart şifreyi değil SHA-256 özetini tutar).
+   Konum, menzil ve yer adı yalnızca yönetici girişiyle değişir. Giriş tek kullanımlık sayıyla
+   (CHAL) yapılır, şifre havadan geçmez. 5 yanlış denemede 5 dk kilit. BOOT düğmesi 5 sn basılı
+   tutulursa şifre sıfırlanır (karta fiziksel erişimi olan sıfırlayabilir).
+
+   Coğrafi rehber: ad -> şehir içinde sabit iki nokta (özet). Kayıt ve arama o noktalara coğrafi
+   yoldan gider; noktaya en yakın kart (sonraki kartı duyamayan) rehber görevi görür. Aramada
+   yalnız ~1 km'ye yuvarlanmış konum döner; kişinin kartı ancak tanışma isteği kabul edilince öğrenilir.
+
    Telefon <-> kart komutları (Nordic UART Service, düz metin, her satır '\n' ile biter).
    Konumlar ondalık derece (41.015137), bilinmiyorsa "-". Her komut TAM BİR cevap alır (OK/ID/SENT/ERR).
      Telefon -> kart:
        HELLO <KISI_8HEX> <takma ad>                           kendini tanıt (ad en fazla 12)
        SEND <KART_12HEX> <KISI_8HEX> <ENLEM> <BOYLAM> <metin> mesaj gönder (en fazla 47 karakter)
-       SETLOC <ENLEM> <BOYLAM>   |  SETLOC -                  bu kartın konumunu yaz / sil
-       SETRANGE <METRE>                                       sanal menzil (0 = kapalı)
        PREV <KART_12HEX> <ENLEM> <BOYLAM>                     önceki kartım buydu (taşındım)
+       CHAL                                                   yönetici girişi için tek kullanımlık sayı iste
+       CLAIM <KOD_6> <OZET_64HEX>                             kartı kur (özet = SHA256(tuz||şifre))
+       ADMIN <CEVAP_64HEX>                                    yönetici girişi (cevap = SHA256(sayı||özet))
+       SETPASS <OZET_64HEX>                                   şifre değiştir            (yönetici)
+       SETLABEL <yer adı> | SETLABEL -                        kartın yer adı            (yönetici)
+       SETLOC <ENLEM> <BOYLAM>   |  SETLOC -                  bu kartın konumu          (yönetici)
+       SETRANGE <METRE>                                       sanal menzil, 0 = kapalı  (yönetici)
+       DIRREG | DIRDEL <ad>                                   adımla rehbere kaydol / kaydı sil
+       DIRFIND <ad>                                           rehberde ara (en sık 5 sn'de bir)
+       INTRO <KISI_8HEX> <onun adı>|<mesaj>                   tanışma isteği (rehber üzerinden)
      Kart -> telefon:
-       ID <KART_12HEX> <KISI_8HEX> <ENLEM> <BOYLAM> <MENZIL>  HELLO kabul edildi
-       OK <KOMUT> ...                                         SETLOC/SETRANGE/PREV kabul edildi
+       ID <KART_12HEX> <KISI_8HEX> <ENLEM> <BOYLAM> <MENZIL> <KURULU 0/1> <yer adı|->
+                                                              HELLO kabul edildi
+       CHAL <TUZ_32HEX> <SAYI_32HEX> <KURULU 0/1>
+       OK <KOMUT> ...                                         komut kabul edildi
+       DIRRES <N> [<KISI_8HEX> <ENLEM> <BOYLAM> <SAAT>]... <ad>   arama sonucu (konum ~1 km)
+       INTRO <KIMDEN_8HEX> <KART_12HEX> <ENLEM> <BOYLAM> <ad>|<mesaj>   tanışma isteği geldi
+       MOVED <KART_12HEX> | MOVEFAIL <KART_12HEX>             eski kart taşınmayı kaydetti / cevap vermedi
        SENT <MSGID_4HEX> <KART_12HEX> <KISI_8HEX>             kart mesajı aldı, sıraya koydu  (✓)
        STORED <MSGID_4HEX> <KISI_8HEX> <ATLAMA> <KART_12HEX> <ENLEM> <BOYLAM>
                                                               alıcının kartında bekliyor
@@ -133,8 +164,26 @@ static const char *TAG = "mesh";
 // kartlara konum verilip menzil girilince masada da çok atlamalı ağ kurulabiliyor.
 
 #define GEO_MARGIN_M     10.0f           // "yaklaşıyorum" demek için en az bu kadar metre ilerleme
+// İlk yayında aday alanı (CBF / BLR "birbirini duyan adaylar" fikri):
+//   Hedefe yaklaşan her kart aday olursa, birbirini duymayan iki aday ikisi birden aktarır ve
+//   bu her atlamada katlanır. Simülasyonda (tools/meshsim) 60 kartlık ağda mesaj başına yayın
+//   ideal sayının ~3,7 katıydı. Çözüm: ilk yayında yalnız şu daire aday:
+//     yayan karttan hedef yönüne R/2 ilerideki nokta merkezli, R/2 yarıçaplı daire (R = menzil).
+//   Çapı R olan dairenin içindeki iki kart arası en fazla R: adaylar birbirini DUYAR, en iyisi
+//   konuşunca ötekiler susar. Daire boşsa (yayan kart aktarma duymaz) yeniden yayında
+//   (TEKRAR) alan kalkar, yaklaşan her kart aday olur.
+//   R bilinmiyorsa (henüz yeterince paket duyulmadı) ±30° dilim kullanılır: 60°'lik dilimin
+//   çapı da yarıçapı kadardır, R gerekmez ama alanı daha küçüktür.
+#define GEO_SECTOR_COS   0.866f          // cos(30°)
+// Bacak (leg) baytının düşük yarısındaki 8 biti: "boşluktan kurtarma taşkını" kopyası
+#define LEG_RECOVERY     0x08
+// Komşu listesi: son duyduğum yayanların konumu (her paket yayanın konumunu zaten taşıyor).
+// Rota DEĞİL, sadece "çevremde kim var": menzil tahmini ve dairede aday var mı kararı için.
+#define NEIGH_SIZE       24
+#define NEIGH_TTL_US     (15LL * 60 * 1000000)    // 15 dk duyulmayan komşu unutulur
+#define RANGE_MIN_SAMPLES 3              // bundan az komşuyla menzil tahmini yapılmaz (dilim kullanılır)
 #define BINDING_SIZE     16              // taşınan kişi kaydı (bu karttan ayrılıp başka karta geçenler)
-#define BINDING_TTL_US   (12LL * 3600 * 1000000)   // 12 saat sonra kayıt unutulur
+#define BINDING_TTL_US   (7LL * 24 * 3600 * 1000000)   // 7 gün sonra kayıt unutulur (kalıcı bellekte durur)
 #define DELIVERED_SIZE   64              // teslim ettiğim son mesajlar (aynı mesaj iki yoldan gelirse)
 #define INBOX_SIZE       32              // kartın saklayabildiği bekleyen mesaj/bildirim sayısı
 #define TXQ_SIZE         32              // gönderim sırasındaki en fazla paket (yoğun aracılar için)
@@ -150,13 +199,22 @@ static const char *TAG = "mesh";
 #define CORRIDOR_MAX_HOPS   32
 // Konumsuz taşkın her yere yayılır: atlama sınırı onu kısıtlayan tek şey.
 #define FLOOD_MAX_HOPS      6
+// Yönlendirilmiş paketin taşkını (şerit uygulanamaz, bkz. relay_packet): konumlar belli ama
+// yol yönlendiren karttan başlıyor. Şehrin yarısını geçecek kadar.
+#define FORWARD_FLOOD_MAX_HOPS 12
 // Şerit: |ben-kaynak| + |ben-hedef| <= D + max(CORRIDOR_PAD_M, D/4)   (D = kaynak-hedef mesafesi)
 #define CORRIDOR_PAD_M      1500.0f
 // Taşkında aynı kopyayı bu kadar kez başkasından duyan kart kendi aktarmasını iptal eder
-#define FLOOD_SUPPRESS_COUNT 2
+// (2 seyrek bölgelerde taşkını söndürüyordu; yayın fırtınası çalışmalarının önerdiği değer 3-4)
+#define FLOOD_SUPPRESS_COUNT 3
 
 // ---- Örtük onay (atlama başına güvenilirlik) ----
 #define HOP_RETRIES         2            // duyulmayan yayını en fazla 2 kez daha yay
+// Tekrarlar da duyulmadıysa ama hedefe benden yakın bir komşu biliyorsam sorun büyük ihtimalle
+// çakışmadır (yoğun trafik), "boşluk" değil: taşkın başlatmadan önce bu kadar rastgele bekleyip
+// bir kez daha yay. Simülasyonda yük altında taşkınlar trafiği katlayıp ağı kilitliyordu.
+#define CONGEST_WAIT_MIN_MS 1500
+#define CONGEST_WAIT_SPAN_MS 3000
 // Sonraki kartın beklemesi (en çok ~760 ms) + yayın süresi + pay
 #define HOP_ACK_WAIT_MS     (900 + 2 * LORA_MAX_AIRTIME_MS)
 
@@ -189,6 +247,11 @@ static const char *TAG = "mesh";
 #define DIR_MAX_RESULTS     3            // bir sonuç paketine sığan kişi sayısı
 #define DIR_COARSE_UDEG     10000        // aramada konum 0,01°'ye (~1 km) yuvarlanır: tam yer verilmez
 #define DIR_HOP_RETRIES     1            // nokta paketinde sonraki kart duyulmazsa "rehber benim"
+// Rehber kartı ancak noktaya bu kadar yakınsa olunur: max(DIR_HOME_MIN_M, 1,5 × tahmini menzil).
+// Noktaya menzilimden uzaksam arada mutlaka benden yakın kart vardır (yoksa o bölge boştur);
+// yayınımın duyulmaması "rehber benim" demek değildir.
+#define DIR_HOME_MIN_M      2000.0f
+#define NEIGH_WARM_MIN      4               // bundan az komşu biliyorsam tablom "soğuk": boşluk sayma
 
 // ---- Görev döngüsü (duty cycle) ----
 // 433 MHz kısa menzilli cihaz bandında genelde %10 (ETSI EN 300 220). Türkiye'deki kesin
@@ -279,6 +342,9 @@ static spi_device_handle_t s_lora_spi;
 #define FLAG_FLOOD         0x01          // taşkın: herkes aktarır (konum yok ya da yedek deneme)
 #define FLAG_FORWARDED     0x02          // eski kart, taşınan kişi için yeni karta yönlendirdi
 #define FLAG_RETX          0x04          // atlama düzeyinde yeniden yayın (örtük onay duyulmadı)
+#define FLAG_LOCAL         0x08          // tek atlamalık yerel kopya (aktarılmaz): rehber kaydını
+                                         // noktanın çevresindeki kartlara da yazmak için
+#define LEG_LOCAL          0x80          // yerel kopyanın bacağı: aslıyla karışmasın (kopya kontrolü)
 
 // Konum: mikro-derece (derece × 1.000.000) tam sayı. 1 mikro-derece ≈ 11 cm.
 #define LOC_UNKNOWN        INT32_MIN
@@ -394,6 +460,7 @@ typedef struct {
     bool          used;
     int64_t       deadline_us;
     uint8_t       retries_left;
+    bool          congest_retry;     // "çakışma olabilir" diye uzun beklemeli ek deneme yapıldı mı
     mesh_packet_t p;                 // yaydığım kopya (hop_count = benim yaydığım)
 } hopwait_t;
 static hopwait_t s_hopwait[HOPWAIT_SIZE];
@@ -438,6 +505,14 @@ typedef struct {
     int64_t  since_us;
 } binding_t;
 static binding_t s_bindings[BINDING_SIZE];
+
+// Saklama kutusu ve taşınma kayıtları kalıcı belleğe (NVS) de yazılır: kart kapanıp açılınca
+// (pil bitti, elektrik gitti) bekleyen mesajlar ve "kişi şuraya taşındı" bilgisi kaybolmasın.
+// Eskiden ikisi de RAM'deydi: gönderen gri ✓✓ görüyor ama mesaj kart kapanınca yok oluyordu.
+// Flash yıpranmasın diye değişiklikler en fazla 30 sn'de bir yazılır.
+#define STORE_SAVE_US    (30LL * 1000000)
+static bool    s_store_dirty    = false;
+static int64_t s_store_saved_us = 0;
 
 // ---- Teslim ettiğim son mesajlar ----
 // Aynı mesaj hem coğrafi yoldan hem taşkın yedeğinden gelebilir: ikinci kez telefona
@@ -517,6 +592,98 @@ static float dist_m(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
     float dx = (float)(lon2 - lon1) * M_PER_UDEG * cosf(mid_lat_rad);
     return sqrtf(dx * dx + dy * dy);
 }
+
+// ---- Komşu listesi (duyduğum yayanların konumu) ----
+typedef struct {
+    bool    used;
+    int32_t lat, lon;
+    int64_t seen_us;
+} neigh_t;
+static neigh_t s_neigh[NEIGH_SIZE];
+
+static void neigh_heard(int32_t tx_lat, int32_t tx_lon)
+{
+    if (!loc_known(s_my_lat, s_my_lon) || !loc_known(tx_lat, tx_lon)) return;
+    if (tx_lat == s_my_lat && tx_lon == s_my_lon) return;
+    int64_t now = esp_timer_get_time();
+    int slot = -1;
+    for (int i = 0; i < NEIGH_SIZE; i++) {
+        neigh_t *n = &s_neigh[i];
+        if (n->used && n->lat == tx_lat && n->lon == tx_lon) {
+            n->seen_us = now;                       // aynı kart (konumu aynı)
+            return;
+        }
+        if (slot < 0 && (!n->used || now - n->seen_us > NEIGH_TTL_US)) slot = i;
+    }
+    if (slot < 0) {                                 // dolu: en eskisinin yerine
+        slot = 0;
+        for (int i = 1; i < NEIGH_SIZE; i++) if (s_neigh[i].seen_us < s_neigh[slot].seen_us) slot = i;
+    }
+    s_neigh[slot] = (neigh_t){ .used = true, .lat = tx_lat, .lon = tx_lon, .seen_us = now };
+}
+
+static bool neigh_fresh(const neigh_t *n)
+{
+    return n->used && esp_timer_get_time() - n->seen_us <= NEIGH_TTL_US;
+}
+
+// Tahmini menzil (m), bilinmiyorsa 0: duyduğum en uzak komşu. Sanal menzil açıksa o kullanılır.
+static float range_estimate(void)
+{
+    if (s_range_m > 0) return (float)s_range_m;
+    int n = 0;
+    float m = 0;
+    for (int i = 0; i < NEIGH_SIZE; i++) {
+        if (!neigh_fresh(&s_neigh[i])) continue;
+        float d = dist_m(s_my_lat, s_my_lon, s_neigh[i].lat, s_neigh[i].lon);
+        if (d > m) m = d;
+        n++;
+    }
+    return n >= RANGE_MIN_SAMPLES ? m : 0;
+}
+
+// (lat,lon) noktası, (tx) konumundaki kartın (dest) yönündeki ilk-yayın aday alanında mı?
+// Alan: R biliniyorsa tx'ten hedef yönünde R/2 ilerideki nokta merkezli R/2 yarıçaplı daire,
+// bilinmiyorsa ±30° dilim. İkisinde de alanın içindeki iki kart birbirini duyar.
+static bool in_area(int32_t tx_lat, int32_t tx_lon, int32_t dest_lat, int32_t dest_lon,
+                    int32_t lat, int32_t lon, float r)
+{
+    const float M_PER_UDEG = 0.11132f;
+    float c  = cosf(((tx_lat / 2 + lat / 2) / 1e6f) * (float)M_PI / 180.0f);
+    float ax = (float)(lon - tx_lon) * M_PER_UDEG * c;
+    float ay = (float)(lat - tx_lat) * M_PER_UDEG;
+    float bx = (float)(dest_lon - tx_lon) * M_PER_UDEG * c;
+    float by = (float)(dest_lat - tx_lat) * M_PER_UDEG;
+    float la = sqrtf(ax * ax + ay * ay), lb = sqrtf(bx * bx + by * by);
+    if (la < 1.0f || lb < 1.0f) return true;
+    if (r > 0) {
+        // Daire: merkez = yayan + (R/2) * (hedef yönü), yarıçap R/2
+        float mx = bx / lb * r / 2, my = by / lb * r / 2;
+        float dx = ax - mx, dy = ay - my;
+        return dx * dx + dy * dy <= (r / 2) * (r / 2);
+    }
+    return ax * bx + ay * by >= GEO_SECTOR_COS * la * lb;
+}
+
+// Ben, bu paketi yayan kartın ilk-yayın aday alanında mıyım?
+static bool in_sector(const mesh_packet_t *p)
+{
+    return in_area(p->tx_lat, p->tx_lon, p->dest_lat, p->dest_lon, s_my_lat, s_my_lon, range_estimate());
+}
+
+// Komşu listemde hedefe benden (en az GEO_MARGIN_M) yakın, yakın zamanda duyduğum bir kart var mı?
+// Yoksa gerçekten "boşluk"tayım; varsa yayınım büyük ihtimalle çakışmada kayboldu.
+static bool progress_neighbor_known(const mesh_packet_t *p)
+{
+    if (!my_loc_known() || !loc_known(p->dest_lat, p->dest_lon)) return false;
+    float d_me = dist_m(s_my_lat, s_my_lon, p->dest_lat, p->dest_lon);
+    for (int i = 0; i < NEIGH_SIZE; i++) {
+        if (!neigh_fresh(&s_neigh[i])) continue;
+        if (dist_m(s_neigh[i].lat, s_neigh[i].lon, p->dest_lat, p->dest_lon) + GEO_MARGIN_M < d_me) return true;
+    }
+    return false;
+}
+
 
 // Konumu telefona yazmak için "41.015137" biçimine çevirir; bilinmiyorsa "-"
 static void udeg_to_str(int32_t v, char *out, int out_size)
@@ -907,6 +1074,9 @@ typedef struct {
     uint8_t  type;                   // tip: onay mesajla aynı numarayı taşıdığı için şart
     uint8_t  leg;                    // yeniden deneme / yönlendirme kopyası ayrı paket sayılır
     bool     handled;                // ben aktardım ya da hedef bendim: tekrar gelirse HOPACK verebilirim
+    bool     suppressed;             // başkası benden önce aktardı: yeniden yayında da aday olmam
+    uint8_t  my_hop;                 // aktardığım kopyanın atlama sayısı (hedefsem 255)
+    uint16_t best_d10;               // duyduğum kopyaları yayanların hedefe en yakını (10 m birim)
 } seen_entry_t;
 
 #define SEEN_SIZE 256
@@ -938,6 +1108,9 @@ static bool seen_before(const mesh_packet_t *p)
     e->type    = p->type;
     e->leg     = p->leg;
     e->handled = false;
+    e->suppressed = false;
+    e->my_hop = 0;
+    e->best_d10 = 0xFFFF;
     s_seen_next = (s_seen_next + 1) % SEEN_SIZE;   // 255'ten sonra 0'a dön
     if (s_seen_count < SEEN_SIZE) {
         s_seen_count++;
@@ -945,10 +1118,34 @@ static bool seen_before(const mesh_packet_t *p)
     return false;
 }
 
-static void seen_mark_handled(const mesh_packet_t *p, bool handled)
+// Bu kopyayı yayan kartın hedefe uzaklığı (10 m birim, bilinmiyorsa 0xFFFF)
+static uint16_t tx_dest_d10(const mesh_packet_t *p, int32_t tx_lat, int32_t tx_lon)
+{
+    if (!loc_known(tx_lat, tx_lon) || !loc_known(p->dest_lat, p->dest_lon)) return 0xFFFF;
+    float d = dist_m(tx_lat, tx_lon, p->dest_lat, p->dest_lon) / 10.0f;
+    return d > 65000.0f ? 65000 : (uint16_t)d;
+}
+static void seen_note_copy(const mesh_packet_t *p, int32_t tx_lat, int32_t tx_lon)
 {
     seen_entry_t *e = seen_find(p);
-    if (e != NULL) e->handled = handled;
+    uint16_t d = tx_dest_d10(p, tx_lat, tx_lon);
+    if (e != NULL && d < e->best_d10) e->best_d10 = d;
+}
+static void seen_mark_relayed(const mesh_packet_t *p, uint8_t my_hop)
+{
+    seen_entry_t *e = seen_find(p);
+    if (e != NULL) {
+        e->handled = true;
+        e->my_hop = my_hop;
+    }
+}
+static void seen_mark_suppressed(const mesh_packet_t *p)
+{
+    seen_entry_t *e = seen_find(p);
+    if (e != NULL) {
+        e->handled = false;
+        e->suppressed = true;
+    }
 }
 
 static const char *type_name(uint8_t type)
@@ -990,7 +1187,7 @@ static void hop_info(const mesh_packet_t *p, char *out, int out_size)
 
 static bool is_geo(const mesh_packet_t *p)
 {
-    return !(p->flags & FLAG_FLOOD) && loc_known(p->dest_lat, p->dest_lon);
+    return !(p->flags & (FLAG_FLOOD | FLAG_LOCAL)) && loc_known(p->dest_lat, p->dest_lon);
 }
 
 // Rehber noktasına giden paket mi? (hedef kart yok, hedef bir konum)
@@ -1072,7 +1269,10 @@ static void hopwait_add(const mesh_packet_t *p)
     w->p = *p;
     w->p.flags &= ~FLAG_RETX;
     // Nokta paketinde "sonraki kart yok" = rehber kartı benim: o yüzden daha az tekrar
-    if (fresh) w->retries_left = is_point_packet(p) ? DIR_HOP_RETRIES : HOP_RETRIES;
+    if (fresh) {
+        w->retries_left  = is_point_packet(p) ? DIR_HOP_RETRIES : HOP_RETRIES;
+        w->congest_retry = false;
+    }
     w->deadline_us = esp_timer_get_time() + (HOP_ACK_WAIT_MS + esp_random() % 200) * 1000LL;
 }
 
@@ -1096,6 +1296,8 @@ static void mesh_send_now(mesh_packet_t *p)
         seen_before(p);                             // sonucu önemli değil, amaç kuyruğa eklemek
         p->tx_lat = s_my_lat;                       // dinleyenler "yayan nerede?" diye buna bakar
         p->tx_lon = s_my_lon;
+        seen_note_copy(p, s_my_lat, s_my_lon);
+
         id_copy(p->relay_id, s_my_id);              // yayan benim (örtük onay ve HOPACK buna göre)
         len = packet_wire_len(p);                   // metnin boş kısmı havaya çıkmaz
         memcpy(wire, p, len);
@@ -1589,6 +1791,7 @@ static binding_t *binding_find(uint32_t user)
         if (b->used && b->user == user) {
             if (now - b->since_us > BINDING_TTL_US) {
                 b->used = false;                    // çok eski: unut
+                s_store_dirty = true;
                 return NULL;
             }
             return b;
@@ -1613,6 +1816,7 @@ static void binding_set(uint32_t user, const uint8_t *card, int32_t lat, int32_t
     b->lat = lat;
     b->lon = lon;
     b->since_us = esp_timer_get_time();
+    s_store_dirty = true;
 }
 
 // Kişi bu karta geri döndü: artık başka yere yönlendirme
@@ -1621,6 +1825,7 @@ static void binding_remove(uint32_t user)
     for (int i = 0; i < BINDING_SIZE; i++) {
         if (s_bindings[i].used && s_bindings[i].user == user) {
             s_bindings[i].used = false;
+            s_store_dirty = true;
         }
     }
 }
@@ -1682,9 +1887,98 @@ static void inbox_put(uint32_t user, uint8_t kind, const mesh_packet_t *p)
     s_inbox[slot].kind      = kind;
     s_inbox[slot].stored_us = esp_timer_get_time();
     s_inbox[slot].p         = *p;
+    s_store_dirty = true;
     ESP_LOGI(TAG, "  -> %08" PRIX32 " bagli degil, %s saklandi (%d/%d)",
              user, kind == INBOX_TIMEOUT ? "TIMEOUT" : type_name(kind), inbox_count(), INBOX_SIZE);
     show_home();
+}
+
+// ---- Kalıcı bellek: saklama kutusu + taşınma kayıtları ----
+// Kartın saati açılışta sıfırdan başlar (gerçek saat yok): kayıtların yaşı saniye olarak
+// saklanır, açılışta "şu kadar önce" diye geri kurulur. Kart kapalı kaldığı süre sayılmaz.
+typedef struct __attribute__((packed)) {
+    uint32_t      user;
+    uint8_t       kind;
+    uint32_t      age_s;
+    mesh_packet_t p;
+} inbox_saved_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t user;
+    uint8_t  card[ID_LEN];
+    int32_t  lat, lon;
+    uint32_t age_s;
+} binding_saved_t;
+
+static void store_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("mesh", NVS_READONLY, &h) != ESP_OK) return;
+    int64_t now = esp_timer_get_time();
+    static inbox_saved_t si[INBOX_SIZE];
+    size_t len = sizeof(si);
+    int ni = 0, nb = 0;
+    if (nvs_get_blob(h, "inbox", si, &len) == ESP_OK) {
+        ni = (int)(len / sizeof(inbox_saved_t));
+        for (int i = 0; i < ni && i < INBOX_SIZE; i++) {
+            s_inbox[i] = (inbox_t){
+                .used = true, .user = si[i].user, .kind = si[i].kind,
+                .stored_us = now - (int64_t)si[i].age_s * 1000000, .p = si[i].p,
+            };
+        }
+    }
+    binding_saved_t sb[BINDING_SIZE];
+    len = sizeof(sb);
+    if (nvs_get_blob(h, "bind", sb, &len) == ESP_OK) {
+        nb = (int)(len / sizeof(binding_saved_t));
+        for (int i = 0; i < nb && i < BINDING_SIZE; i++) {
+            binding_t *b = &s_bindings[i];
+            b->used = true;
+            b->user = sb[i].user;
+            id_copy(b->card, sb[i].card);
+            b->lat = sb[i].lat;
+            b->lon = sb[i].lon;
+            b->since_us = now - (int64_t)sb[i].age_s * 1000000;
+        }
+    }
+    nvs_close(h);
+    if (ni > 0 || nb > 0) ESP_LOGI(TAG, "Kalici bellek: %d saklanan kayit, %d tasinma kaydi yuklendi", ni, nb);
+}
+
+static void store_save_service(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (!s_store_dirty || now - s_store_saved_us < STORE_SAVE_US) return;
+    static inbox_saved_t si[INBOX_SIZE];
+    binding_saved_t sb[BINDING_SIZE];
+    int ni = 0, nb = 0;
+    for (int i = 0; i < INBOX_SIZE; i++) {
+        if (!s_inbox[i].used) continue;
+        si[ni].user  = s_inbox[i].user;
+        si[ni].kind  = s_inbox[i].kind;
+        si[ni].age_s = (uint32_t)((now - s_inbox[i].stored_us) / 1000000);
+        si[ni].p     = s_inbox[i].p;
+        ni++;
+    }
+    for (int i = 0; i < BINDING_SIZE; i++) {
+        binding_t *b = &s_bindings[i];
+        if (!b->used || now - b->since_us > BINDING_TTL_US) continue;
+        sb[nb].user = b->user;
+        id_copy(sb[nb].card, b->card);
+        sb[nb].lat = b->lat;
+        sb[nb].lon = b->lon;
+        sb[nb].age_s = (uint32_t)((now - b->since_us) / 1000000);
+        nb++;
+    }
+    nvs_handle_t h;
+    if (nvs_open("mesh", NVS_READWRITE, &h) == ESP_OK) {
+        if (ni > 0) nvs_set_blob(h, "inbox", si, ni * sizeof(inbox_saved_t)); else nvs_erase_key(h, "inbox");
+        if (nb > 0) nvs_set_blob(h, "bind", sb, nb * sizeof(binding_saved_t)); else nvs_erase_key(h, "bind");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    s_store_dirty = false;
+    s_store_saved_us = now;
 }
 
 // =====================================================================
@@ -1865,11 +2159,13 @@ static void inbox_forward_moved(void)
         if (b == NULL) continue;
         if (e->kind == INBOX_TIMEOUT) {
             e->used = false;                        // yerel bildirim, taşınamaz: bırak
+            s_store_dirty = true;
             continue;
         }
         if (!txq_has_space()) return;
         forward_to_binding(&e->p, b);
         e->used = false;
+        s_store_dirty = true;
         show_home();
     }
 }
@@ -1918,8 +2214,16 @@ static void deliver_local(const mesh_packet_t *p)
         if (d != NULL) {
             // Aynı mesajın ikinci kopyası (ör. taşkın yedeği): telefona tekrar verme.
             // Gönderen yeniden denediyse ilk cevabım kaybolmuştur: cevabı tekrarla.
-            ESP_LOGI(TAG, "  -> #%04X zaten teslim edildi, cevap tekrarlaniyor", p->msg_id);
-            if (d->result != 0) send_reply(p, d->result, d->who);
+            if (d->result != 0) {
+                ESP_LOGI(TAG, "  -> #%04X zaten teslim edildi, cevap tekrarlaniyor", p->msg_id);
+                send_reply(p, d->result, d->who);
+            } else if (b != NULL) {
+                // Yönlendirdiğim mesajın yeni bir kopyası (gönderenin yedek denemesi): ilk
+                // yönlendirmem yolda kaybolmuş olabilir. Eskiden bu kopya atılıyordu, mesaj
+                // kayboluyordu. Yeni bacak numarasıyla yeniden yönlendir (yeni kart kopyayı ayıklar).
+                ESP_LOGI(TAG, "  -> #%04X daha once yonlendirilmisti, yeni kopya tekrar yonlendiriliyor", p->msg_id);
+                forward_to_binding(p, b);
+            }
             return;
         }
         if (ph != NULL && hand_message_to_phone(ph, p)) {
@@ -2033,6 +2337,7 @@ static int inbox_flush(phone_t *ph)
             break;                                  // telefon yazılamıyor: kalsın, sonra denenir
         }
         e->used = false;
+        s_store_dirty = true;
         delivered++;
     }
     return delivered;
@@ -2397,6 +2702,8 @@ static void dir_send(uint8_t type, const char *point_name, uint32_t src_user, ui
     }
 }
 
+static bool dir_near_point(const mesh_packet_t *p);
+
 // Ben bu paketin rehber kartıyım (noktaya en yakın): işle.
 static void dir_home_handle(const mesh_packet_t *p)
 {
@@ -2427,6 +2734,16 @@ static void dir_home_handle(const mesh_packet_t *p)
         snprintf(l2, sizeof(l2), "%.12s", norm);
         snprintf(l3, sizeof(l3), "kayit: %d", dir_count());
         display_show("REHBER KAYDI", l2, p->text[0] == 'D' ? "silindi" : "kaydedildi", l3);
+        // Noktaya en yakın kart kayıt ve arama için aynı kart çıkmayabilir (kayıp, çakışma, yeni
+        // açılan kart). Kaydı tek atlamalık yerel yayınla noktanın çevresindeki kartlara da yaz:
+        // aramayı hangi yakın kart karşılarsa karşılasın kayıt onda olsun. Simülasyonda kayıt
+        // ve arama aynı noktada farklı kartlara düşüyor, arama "0 kişi" dönüyordu.
+        mesh_packet_t c = *p;
+        c.flags     = FLAG_LOCAL;
+        c.leg       = (uint8_t)(p->leg | LEG_LOCAL);
+        c.hop_count = (uint8_t)(p->hop_count + 1);
+        memset(c.relay_id, 0, ID_LEN);
+        txq_push(&c, 100 + esp_random() % 300);
         return;
     }
 
@@ -2467,6 +2784,13 @@ static void dir_home_handle(const mesh_packet_t *p)
             n++;
         }
         r.text[0] = (char)n;
+        if (n == 0 && !dir_near_point(p)) {
+            // Noktaya uzağım: rehber olmam büyük ihtimalle yayınımın duyulmamasından (yoğun ağda
+            // çakışma). Gerçek rehber kartı da cevap verecek; "0 kişi" cevabım onu gölgelemesin.
+            // Kayıt bende varsa (az kartlı ağ: masadaki 3 kart) yukarıda bulunur ve cevap verilir.
+            ESP_LOGI(TAG, "REHBER: '%s' bende yok ve noktaya uzagim: cevap vermiyorum", norm);
+            return;
+        }
         ESP_LOGI(TAG, "REHBER: '%s' arandi, %d kisi bulundu", norm, n);
         snprintf(l2, sizeof(l2), "%.12s", norm);
         snprintf(l3, sizeof(l3), "bulunan: %d", n);
@@ -2973,6 +3297,8 @@ static bool in_corridor(const mesh_packet_t *p, float *excess_m)
 // Aracı olarak paketi tekrar yayar (atlama hakkı varsa).
 // Coğrafi pakette sadece hedefe YAKLAŞAN kart aktarır.
 // Taşkında herkes aktarır ama: şerit dışındakiler susar, atlama sınırı türe göre değişir.
+static bool answered(const mesh_packet_t *p);
+
 static void relay_packet(const mesh_packet_t *p, int rssi)
 {
     char l3[40], l4[40], dshort[8];
@@ -2980,9 +3306,21 @@ static void relay_packet(const mesh_packet_t *p, int rssi)
     snprintf(l3, sizeof(l3), "%s > kart %s", type_name(p->type), dshort);
 
     int delay_ms;
+    if (answered(p)) {
+        // Bu isteğin hedefe ulaştığını (cevabını) duydum: aktarmak boşa yayın
+        ESP_LOGI(TAG, "  -> #%04X hedefe zaten ulasti (cevabini duydum): aktarmiyorum, susuyorum", p->msg_id);
+        return;
+    }
     if (!is_geo(p)) {
-        bool corridor = has_corridor(p);
-        int max_hops = corridor ? CORRIDOR_MAX_HOPS : FLOOD_MAX_HOPS;
+        // Yönlendirilmiş pakette (eski kart / rehber kartı -> kişinin kartı) kaynak konumu,
+        // mesajı ilk yazan kartın konumudur; paket ise yönlendiren karttan yola çıkar. Şerit
+        // kaynak-hedef arasına çizilirse yönlendiren kartın çevresi şeridin dışında kalabilir ve
+        // taşkın daha başlamadan söner (kişi göndericinin ters yönüne taşındıysa). Bu yüzden
+        // yönlendirilmiş pakette şerit uygulanmaz; taşkın sınırlı atlama ve susturma ile söner.
+        bool corridor = has_corridor(p) && !(p->flags & FLAG_FORWARDED);
+        int max_hops = corridor ? CORRIDOR_MAX_HOPS
+                     : ((p->flags & FLAG_FORWARDED) && has_corridor(p)) ? FORWARD_FLOOD_MAX_HOPS
+                     : FLOOD_MAX_HOPS;
         if (corridor && !my_loc_known()) max_hops = FLOOD_MAX_HOPS;   // şeridi ölçemem: kısa tut
         if (p->hop_count >= max_hops) {
             ESP_LOGW(TAG, "  -> tasma atlama siniri doldu (%d), paket olur", p->hop_count);
@@ -3019,6 +3357,13 @@ static void relay_packet(const mesh_packet_t *p, int rssi)
             display_show("Paket var, hedef", "ben degilim", l3, "uzaktayim: susuyorum");
             return;
         }
+        // İlk yayında yalnız hedef yönündeki dilim aday (birbirini duyan kartlar).
+        // Yeniden yayında (TEKRAR) dilim kalkar: dilimde kimse yoksa yan yollar da denenir.
+        if (!(p->flags & FLAG_RETX) && !isinf(d_prev) && !in_sector(p)) {
+            ESP_LOGI(TAG, "  -> yaklasiyorum ama dilim disindayim: ilk yayinda susuyorum");
+            display_show("Paket var, hedef", "ben degilim", l3, "dilim disi: bekliyor");
+            return;
+        }
         // Hedefe ne kadar yakınsam o kadar az beklerim: en çok ilerleten ilk konuşur,
         // ötekiler onu duyunca susar (maybe_suppress). Adaylar arasındaki fark CAD'in
         // yakalayabileceği kadar büyük (onlarca ms) olsun diye pencere 600 ms.
@@ -3033,7 +3378,7 @@ static void relay_packet(const mesh_packet_t *p, int rssi)
     relay.hop_count++;                              // bir atlama daha
     relay.flags &= ~FLAG_RETX;                      // yeniden yayın işareti benim yayınıma geçmez
     if (txq_push(&relay, delay_ms)) {
-        seen_mark_handled(p, true);                 // tekrar (RETX) gelirse HOPACK verebilirim
+        seen_mark_relayed(p, relay.hop_count);      // tekrar (RETX) gelirse HOPACK verebilirim
     }
 }
 
@@ -3062,7 +3407,7 @@ static void maybe_suppress(const mesh_packet_t *heard)
         q->heard++;
         if (q->heard >= FLOOD_SUPPRESS_COUNT) {
             q->used = false;
-            seen_mark_handled(heard, false);
+            seen_mark_suppressed(heard);
             ESP_LOGI(TAG, "  -> ayni tasma kopyasi %d kez duyuldu: kopyam iptal", q->heard);
         }
         return;
@@ -3074,7 +3419,7 @@ static void maybe_suppress(const mesh_packet_t *heard)
     float d_me = my_loc_known() ? dist_m(s_my_lat, s_my_lon, heard->dest_lat, heard->dest_lon) : INFINITY;
     if (d_heard < d_me) {
         q->used = false;
-        seen_mark_handled(heard, false);            // aktaran o; tekrar gelirse o onaylar
+        seen_mark_suppressed(heard);                // aktaran o; tekrar gelirse o onaylar
         hopwait_cancel(heard);                      // (bu bir yeniden yayınımsa) takibi de bırak
         ESP_LOGI(TAG, "  -> hedefe daha yakin kart yaydi (%.0f m < %.0f m): kopyam iptal", d_heard, d_me);
     }
@@ -3087,6 +3432,62 @@ static uint8_t reply_type_of(uint8_t type)
     return 0;
 }
 
+// Cevabı duyulmuş (hedefe ulaşmış) istekler: (gönderen kart, mesaj no, istek türü).
+// Teslimden sonra hedefin çevresinde kalan yan kopyalar, "sonraki kart duyulmadı" deyip yedek
+// taşkın başlatıyordu: 600 kartlık simülasyonda teslim edilmiş tek mesaj için ~400 fazla yayın.
+typedef struct { uint8_t src[ID_LEN]; uint16_t msg_id; uint8_t type; bool used; } answered_t;
+#define ANSWERED_SIZE 32
+static answered_t s_answered[ANSWERED_SIZE];
+static int s_answered_next;
+
+static bool answered(const mesh_packet_t *p)
+{
+    // Yönlendirilmiş kopya (eski karttan yeni karta) aynı mesaj numarasını taşır ama ayrı bir
+    // yolculuktur: önceki cevaplar onu durdurmamalı.
+    if (p->flags & FLAG_FORWARDED) return false;
+    for (int i = 0; i < ANSWERED_SIZE; i++) {
+        const answered_t *a = &s_answered[i];
+        if (a->used && a->msg_id == p->msg_id && a->type == p->type && id_equal(a->src, p->source_id)) return true;
+    }
+    return false;
+}
+
+// Hedefin cevabını duydum (ACK/STORED/MOVED_ACK): isteği hedefe taşımak için sırada bekleyen
+// kopyam artık gereksiz (hedef paketi zaten almış).
+static void reply_heard(const mesh_packet_t *p)
+{
+    uint8_t req;
+    if (p->type == MSG_TYPE_ACK || p->type == MSG_TYPE_STORED) req = MSG_TYPE_MESSAGE;
+    else if (p->type == MSG_TYPE_MOVED_ACK) req = MSG_TYPE_MOVED;
+    else return;
+    // Yalnızca kesin teslim (ACK, TASINMA-ONAY) kaydedilir: SAKLANDI'dan sonra mesaj kişi
+    // taşınınca yeni karta yönlenebilir.
+    if (p->type != MSG_TYPE_STORED) {
+        answered_t *a = &s_answered[s_answered_next];
+        s_answered_next = (s_answered_next + 1) % ANSWERED_SIZE;
+        memcpy(a->src, p->dest_id, ID_LEN);
+        a->msg_id = p->msg_id;
+        a->type   = req;
+        a->used   = true;
+    }
+    // Bu istek için örtük onay beklemem de gereksiz: yeniden yayma, yedek taşkın başlatma
+    for (int i = 0; i < HOPWAIT_SIZE; i++) {
+        hopwait_t *w = &s_hopwait[i];
+        if (w->used && w->p.type == req && w->p.msg_id == p->msg_id && id_equal(w->p.source_id, p->dest_id)) {
+            w->used = false;
+        }
+    }
+    for (int i = 0; i < TXQ_SIZE; i++) {
+        txq_t *q = &s_txq[i];
+        if (q->used && q->p.type == req && q->p.msg_id == p->msg_id && q->p.hop_count > 0 &&
+            id_equal(q->p.source_id, p->dest_id) && !id_equal(q->p.source_id, s_my_id)) {
+            q->used = false;
+            seen_mark_suppressed(&q->p);
+            ESP_LOGI(TAG, "  -> #%04X hedefin cevabini duydum: aktarma kopyam iptal", p->msg_id);
+        }
+    }
+}
+
 static void hopwait_heard(const mesh_packet_t *p)
 {
     for (int i = 0; i < HOPWAIT_SIZE; i++) {
@@ -3097,6 +3498,14 @@ static void hopwait_heard(const mesh_packet_t *p)
             // Aynı paket: sonraki kart aktardı (daha çok atlama) ya da hedef yönlendirdi (yeni bacak)
             ok = (p->leg == w->p.leg && p->hop_count > w->p.hop_count) ||
                  ((p->leg >> 4) > (w->p.leg >> 4));
+            // Aynı paketi hedefe benden daha yakın bir kart yaydı (aynı atlamada da olsa):
+            // paket benim önüme geçti, yeniden yaymam gereksiz. (İki aday birbirini duymadan
+            // ikisi de aktardığında ikinci kol eskiden boşuna tekrar ve taşkın yapıyordu.)
+            if (!ok && p->leg == w->p.leg && is_geo(p) && my_loc_known() && loc_known(p->tx_lat, p->tx_lon)) {
+                float d_tx = dist_m(p->tx_lat, p->tx_lon, p->dest_lat, p->dest_lon);
+                float d_me = dist_m(s_my_lat, s_my_lon, p->dest_lat, p->dest_lon);
+                ok = d_tx + GEO_MARGIN_M < d_me;
+            }
         } else if (id_equal(p->dest_id, w->p.source_id)) {
             // Hedefin cevabı: mesaja ACK/STORED, MOVED'e MOVED_ACK
             ok = (w->p.type == MSG_TYPE_MESSAGE && (p->type == MSG_TYPE_ACK || p->type == MSG_TYPE_STORED)) ||
@@ -3111,6 +3520,28 @@ static void hopwait_heard(const mesh_packet_t *p)
 
 static void hopack_heard(const hop_ack_t *a)
 {
+    // Başkasına giden onay: o paketi biri zaten aldı ve aktardı. Sırada bekleyen kopyam varsa
+    // (yeniden yayında aday olmuştum) gereksiz, iptal et.
+    mesh_packet_t k = {0};
+    id_copy(k.source_id, a->source_id);
+    k.msg_id = a->msg_id;
+    k.type = a->acked_type;
+    k.leg = a->leg;
+    txq_t *q = txq_find_same(&k);
+    if (q != NULL && q->p.hop_count > 0 && !id_equal(q->p.source_id, s_my_id) && !id_equal(a->to_id, s_my_id)) {
+        q->used = false;
+        seen_mark_suppressed(&k);
+        ESP_LOGI(TAG, "  -> #%04X baskasi aldi (ATLAMA-ONAY duydum): kopyam iptal", a->msg_id);
+    }
+    // Aynı onayı başkası verdi: benim sıradaki onayım gereksiz (onay yağmuru çarpışmasın)
+    for (int i = 0; i < TXQ_SIZE; i++) {
+        txq_t *h = &s_txq[i];
+        if (h->used && h->p.type == MSG_TYPE_HOPACK && h->p.msg_id == a->msg_id &&
+            h->p.hop_count == a->acked_type && h->p.leg == a->leg &&
+            id_equal(h->p.source_id, a->source_id) && id_equal(h->p.dest_id, a->to_id)) {
+            h->used = false;
+        }
+    }
     if (!id_equal(a->to_id, s_my_id)) return;
     for (int i = 0; i < HOPWAIT_SIZE; i++) {
         hopwait_t *w = &s_hopwait[i];
@@ -3122,6 +3553,22 @@ static void hopack_heard(const hop_ack_t *a)
     }
 }
 
+// Son NEIGH_TTL içinde duyduğum farklı komşu sayısı
+static int neigh_fresh_count(void)
+{
+    int c = 0;
+    for (int i = 0; i < NEIGH_SIZE; i++) if (neigh_fresh(&s_neigh[i])) c++;
+    return c;
+}
+
+static bool dir_near_point(const mesh_packet_t *p)
+{
+    if (!my_loc_known()) return false;
+    float r = 1.5f * range_estimate();
+    if (r < DIR_HOME_MIN_M) r = DIR_HOME_MIN_M;
+    return dist_m(s_my_lat, s_my_lon, p->dest_lat, p->dest_lon) <= r;
+}
+
 // Onayı gelmeyen yayınlarımı yeniden yayar. Ana döngüden çağrılır.
 static void hopwait_service(void)
 {
@@ -3131,12 +3578,70 @@ static void hopwait_service(void)
         if (!w->used || now < w->deadline_us) continue;
         if (w->retries_left == 0) {
             w->used = false;
+            bool closer_known = is_geo(&w->p) && progress_neighbor_known(&w->p);
+            if (is_point_packet(&w->p) && !closer_known) {
+                // Noktaya benden yakın kart yok: rehber kartı benim. Konumu girilmemiş kart da
+                // (masadaki deneme düzeni) rehber olabilir; yoksa rehber hiç çalışmaz.
+                ESP_LOGI(TAG, "  -> #%04X %s: noktaya en yakin kart benim, rehber olarak isliyorum",
+                         w->p.msg_id, type_name(w->p.type));
+                dir_home_handle(&w->p);
+                continue;
+            }
+            // Eskiden nokta paketinde "aktarma duymadım" = "rehber benim" sayılıyordu. Yoğun ya da
+            // kayıplı ağda yayını duyulmayan HER kart (şehrin öbür ucundaki gönderen bile)
+            // kendini rehber sanıp "0 kişi" cevabı veriyordu: simülasyonda tek arama için 13 kart.
+            // Uygulama iki cevap gelince beklemeyi bıraktığı için gerçek sonuç kayboluyordu.
+            // Şimdi noktaya benden yakın komşu biliyorsam rehber olmam; aşağıda bekleyip yeniden denerim.
+            // Komşu tablom henüz boşsa (kart yeni açıldı, az trafik duydu) "hedefe yakın komşu
+            // bilmiyorum" boşluk demek değildir. Eskiden bu durumda hemen şeritli taşkın
+            // başlıyordu: 600 kartlık simülasyonda açılıştan sonraki ilk mesaj teslim edildiği
+            // halde yan kopyalar ~400 fazla yayın yaptırıyordu. Önce bekleyip bir kez daha dene.
+            bool cold = is_geo(&w->p) && !closer_known && neigh_fresh_count() < NEIGH_WARM_MIN;
+            if ((closer_known || cold) && !w->congest_retry) {
+                // Hedefe benden yakın komşularım var: duyulmamam büyük ihtimalle çakışma. Hemen
+                // taşkın başlatmak yükü katlar (yeni çakışmalar, yeni taşkınlar). Kanal sakinleşsin
+                // diye uzun ve rastgele bekleyip bir kez daha dene; o da duyulmazsa aşağıdaki yol.
+                w->used          = true;
+                w->congest_retry = true;
+                w->retries_left  = 1;
+                w->deadline_us   = now + (CONGEST_WAIT_MIN_MS + esp_random() % CONGEST_WAIT_SPAN_MS) * 1000LL;
+                ESP_LOGW(TAG, "  -> #%04X %s: ileride komsu var, cakisma olabilir: bekleyip yeniden deneniyor",
+                         w->p.msg_id, type_name(w->p.type));
+                continue;
+            }
             if (is_point_packet(&w->p)) {
-                // Noktaya benden yakın kart yok: rehber kartı benim
-                if (my_loc_known()) {
-                    ESP_LOGI(TAG, "  -> #%04X %s: noktaya en yakin kart benim, rehber olarak isliyorum",
+                // Noktaya yakın komşu var ama ikinci deneme de duyulmadı: rehber ben değilim,
+                // bırak. Öbür rehber noktasına giden kopya ve uygulamanın yeniden araması var.
+                ESP_LOGW(TAG, "  -> #%04X %s: noktaya daha yakin komsu var ama duyulmadi, birakildi",
+                         w->p.msg_id, type_name(w->p.type));
+                continue;
+            }
+            if (answered(&w->p)) continue;          // hedef zaten aldı (cevabını duydum)
+            if (cold) {
+                // Bekleyip yeniden denedim, hâlâ ilerleyen komşu duymadım ve tablom soğuk: buradan
+                // taşkın başlatmıyorum. Ana kopya başka yoldan gitmiş olabilir; gitmediyse
+                // göndericinin uçtan uca yedeği (seritli taşkın) devreye girer.
+                ESP_LOGW(TAG, "  -> #%04X %s: komsu tablom bos, tasma baslatmiyorum (uctan uca yedek devrede)",
+                         w->p.msg_id, type_name(w->p.type));
+                continue;
+            }
+            if (is_geo(&w->p) && !(w->p.leg & LEG_RECOVERY)) {
+                // Benden hedefe yakın komşu yok (coğrafi yönlendirmenin "boşluk" durumu) ya da
+                // yayınlarım hep kayboldu. Eskiden paket burada ölüyor, kaynak ancak uçtan uca
+                // süre dolunca (~30 sn) taşkınla deniyordu. Şimdi buradan şeritli taşkın başlar:
+                // taşkın engelin etrafından dolanır. Yeni bacak: yolda coğrafi kopyayı görenler
+                // bunu ayrı paket sayar.
+                mesh_packet_t f = w->p;
+                f.flags = (uint8_t)((f.flags | FLAG_FLOOD) & ~FLAG_RETX);
+                f.leg  |= LEG_RECOVERY;
+                if (seen_find(&f) != NULL) {
+                    // Başka bir kart bu paket için kurtarma taşkınını zaten başlattı (ben de duydum)
+                    ESP_LOGI(TAG, "  -> #%04X %s: kurtarma tasmasi zaten basladi", w->p.msg_id, type_name(w->p.type));
+                    continue;
+                }
+                if (txq_push(&f, esp_random() % 100)) {
+                    ESP_LOGW(TAG, "  -> #%04X %s: hedefe yakin komsu yok, buradan seritli tasma basliyor",
                              w->p.msg_id, type_name(w->p.type));
-                    dir_home_handle(&w->p);
                 }
                 continue;
             }
@@ -3178,8 +3683,25 @@ static void handle_packet(mesh_packet_t *p, int rssi)
         }
     }
 
+    neigh_heard(p->tx_lat, p->tx_lon);
+
+    // ---- Yerel rehber kopyası: aktarılmaz, onaylanmaz; noktaya yakınsam kaydı ben de tutarım ----
+    if (p->flags & FLAG_LOCAL) {
+        if (seen_before(p)) return;
+        if (p->type == MSG_TYPE_DIR_REG && (dir_near_point(p) || !my_loc_known())) {
+            char norm[NICK_MAX + 1];
+            dir_norm(p->name, norm, sizeof(norm));
+            if (p->text[0] == 'D') dir_del(norm, p->src_user);
+            else dir_put(norm, p->src_user, p->source_id, p->src_lat, p->src_lon);
+            ESP_LOGI(TAG, "  -> rehber kaydinin yerel kopyasi: '%s' %08" PRIX32 " %s", norm, p->src_user,
+                     p->text[0] == 'D' ? "silindi" : "kaydedildi");
+        }
+        return;
+    }
+
     // ---- 1. Örtük onay: bu paket, beklediğim bir yayınımın ilerlediğini mi gösteriyor? ----
     hopwait_heard(p);
+    reply_heard(p);
 
     bool for_me = id_equal(p->dest_id, s_my_id);
 
@@ -3190,18 +3712,41 @@ static void handle_packet(mesh_packet_t *p, int rssi)
         }
         // Yayan, benim aktarmamı (ya da cevabımı) duymamış ve tekrar yaymış: "aldım" de.
         seen_entry_t *e = seen_find(p);
-        if ((p->flags & FLAG_RETX) && e != NULL && e->handled) {
+        uint16_t tx_d10 = tx_dest_d10(p, p->tx_lat, p->tx_lon);
+        // Bu paketin yayandan DAHA İLERİDE (hedefe daha yakın) bir kopyasını duydum mu?
+        // Öyleyse paket yayanın önüne geçmiş (başka koldan da olabilir): onun yeniden
+        // denemesi gereksiz. Bunu bilmeyen kol eskiden "boşluk" sanıp taşkın başlatıyordu.
+        bool ahead = e != NULL && is_geo(p) && e->best_d10 != 0xFFFF && tx_d10 != 0xFFFF &&
+                     (uint32_t)e->best_d10 + 2 < tx_d10;
+        seen_note_copy(p, p->tx_lat, p->tx_lon);
+        // "Aldım" yalnız paketi yayandan İLERİYE taşıdıysam (ya da hedef bensem) doğru.
+        // Daha önceki bir atlamada aktarmışsam ben geride kaldım: onay verirsem yayan
+        // yeniden denemeyi bırakır ve paket yolda ölür.
+        if ((p->flags & FLAG_RETX) && e != NULL && e->handled && e->my_hop > p->hop_count) {
             ESP_LOGI(TAG, "  -> tekrar yayin, zaten aldim: ATLAMA-ONAY yollaniyor");
             send_hopack(p);
+        } else if ((p->flags & FLAG_RETX) && ahead) {
+            ESP_LOGI(TAG, "  -> tekrar yayin, paket yayandan ileride duyuldu: ATLAMA-ONAY yollaniyor");
+            send_hopack(p);
+        } else if ((p->flags & FLAG_RETX) && e != NULL && e->handled) {
+            ESP_LOGI(TAG, "  -> tekrar yayin ama ben gerideyim (atlama %d <= %d): onay vermiyorum",
+                     e->my_hop, p->hop_count);
+        } else if ((p->flags & FLAG_RETX) && e != NULL && !e->suppressed && !for_me && is_geo(p) &&
+                   txq_find_same(p) == NULL) {
+            // İlk yayında dilim dışındaydım; yayan kart kimseyi duymamış, alanı genişletti
+            ESP_LOGI(TAG, "  -> tekrar yayin, ilk seferde dilim disindaydim: aday oluyorum");
+            relay_packet(p, rssi);
         } else {
             ESP_LOGI(TAG, "  -> daha once goruldu, atildi");
         }
         return;
     }
 
+    seen_note_copy(p, p->tx_lat, p->tx_lon);
+
     // ---- 3. Hedef kart ben miyim? ----
     if (for_me) {
-        seen_mark_handled(p, true);
+        seen_mark_relayed(p, 255);                  // hedef benim: her tekrara onay veririm
         // Cevapların cevabı yok: son atlamayı kısa onayla kapat (yoksa yayan boşuna tekrarlar).
         // Mesaj ve MOVED'de cevabın kendisi (ACK/STORED/MOVED_ACK) onay yerine geçer.
         if (p->type == MSG_TYPE_ACK || p->type == MSG_TYPE_STORED || p->type == MSG_TYPE_MOVED_ACK ||
@@ -3236,7 +3781,12 @@ static void pending_service(void)
             memset(r.relay_id, 0, ID_LEN);
             pd->p             = r;
             pd->flood_retried = true;
-            pd->deadline_us   = now + e2e_timeout_ms(&r) * 1000LL;
+            // Taşkın genelde bir engelin (boşluğun) etrafından dolanmak için yapılıyor: gerçek yol
+            // düz çizgiden çok daha uzun olabilir. Simülasyonda düz çizgiye göre süre yetmiyor,
+            // mesaj ulaştığı halde TIMEOUT dönüyordu: yedek denemeye iki kat süre.
+            int wait_ms = 2 * e2e_timeout_ms(&r);
+            if (wait_ms > E2E_MAX_MS) wait_ms = E2E_MAX_MS;
+            pd->deadline_us   = now + wait_ms * 1000LL;
             txq_push(&r, 0);
             ESP_LOGW(TAG, "%s #%04X icin cevap yok: %s ile yeniden deneniyor", type_name(r.type), pd->msg_id,
                      has_corridor(&r) ? "seritli tasma" : "tasma");
@@ -3291,6 +3841,7 @@ void app_main(void)
         new_setup_code();                           // ekranda gösterilecek kurulum kodu
     }
     dir_load();
+    store_load();
 
     // BOOT düğmesi: basılı tutunca şifre sıfırlanır (iç direnç yukarı çeker, basınca 0)
     gpio_config_t btn = {
@@ -3335,6 +3886,7 @@ void app_main(void)
             memcpy(&a, rx_buffer, sizeof(a));
             if (!(s_range_m > 0 && my_loc_known() && loc_known(a.tx_lat, a.tx_lon) &&
                   dist_m(s_my_lat, s_my_lon, a.tx_lat, a.tx_lon) > (float)s_range_m)) {
+                neigh_heard(a.tx_lat, a.tx_lon);
                 hopack_heard(&a);
             }
         } else if (length >= PACKET_MIN_LEN && length <= (int)sizeof(mesh_packet_t) &&
@@ -3369,6 +3921,7 @@ void app_main(void)
 
         // ---- 7. Rehber kayıtlarını kalıcı belleğe yaz, BOOT düğmesine bak ----
         dir_save_service();
+        store_save_service();
         reset_button_service();
 
         vTaskDelay(pdMS_TO_TICKS(10));

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import com.example.lorameshapp.MainActivity
 import com.example.lorameshapp.R
 
@@ -53,8 +54,17 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val style = NotificationCompat.MessagingStyle(senderName)
-            .addMessage(text, System.currentTimeMillis(), senderName)
+        // Aynı kişiden okunmamış önceki mesajlar bildirimde kalsın (eskiden her yeni mesaj
+        // öncekini siliyordu): ekrandaki bildirimin mesaj listesine ekle
+        val id = peerUserId.hashCode()
+        val existing = runCatching {
+            context.getSystemService(NotificationManager::class.java)
+                ?.activeNotifications?.firstOrNull { it.id == id }?.notification
+        }.getOrNull()
+        val sender = Person.Builder().setName(senderName).build()
+        val style = existing?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it) }
+            ?: NotificationCompat.MessagingStyle(Person.Builder().setName("Ben").build())
+        style.addMessage(text, System.currentTimeMillis(), sender)
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -66,7 +76,7 @@ object NotificationHelper {
 
         val notificationManager = NotificationManagerCompat.from(context)
         try {
-            notificationManager.notify(peerUserId.hashCode(), builder.build())
+            notificationManager.notify(id, builder.build())
         } catch (_: SecurityException) {
             // Bildirim izni verilmeyen durumda yut
         }

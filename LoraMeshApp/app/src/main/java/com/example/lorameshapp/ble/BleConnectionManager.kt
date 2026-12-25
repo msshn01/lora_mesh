@@ -70,6 +70,7 @@ class BleConnectionManager private constructor(
         val TX_CHAR_UUID: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E") // Notify (Kart -> Telefon)
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
+        private val SECRET_COMMANDS = setOf("CLAIM", "ADMIN", "SETPASS")
         const val MAX_TEXT_LEN = 47          // kartın kabul ettiği en uzun metin (ASCII)
         private const val MAX_LOG_LINES = 500
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L   // bağlandıktan sonra ID gelmezse vazgeç
@@ -614,6 +615,9 @@ class BleConnectionManager private constructor(
     }
 
     private fun writeLine(line: String, pending: Pending) {
+        // Kurulum kodu ve şifre özetleri kayda yazılmaz
+        val cmd = line.substringBefore(' ')
+        addLog("Telefon -> Kart: " + if (cmd in SECRET_COMMANDS) "$cmd ***" else line)
         val payload = "$line\n".toByteArray(Charsets.UTF_8)
         synchronized(gattWriteQueue) {
             // Cevap sırası yazma sırasıyla aynı olsun diye ikisi birlikte eklenir
@@ -634,6 +638,16 @@ class BleConnectionManager private constructor(
                 _sendEvents.emit(SendEvent.Error(reason))
             }
         }
+    }
+
+    // "OK <KOMUT>" / "CHAL" cevabını aynı komutu bekleyen kayda eşler. Cevap sırası yazma
+    // sırasıyla aynı olduğundan bu normalde sıranın başıdır; ama zaman aşımına uğrayıp sıradan
+    // silinmiş bir komutun geç gelen cevabı, sıradaki başka bir komutun cevabı sanılmasın.
+    private fun popPendingOther(cmd: String?): Pending.Other? {
+        val match = pendingResponses.firstOrNull { it is Pending.Other && (cmd == null || it.cmd == cmd) }
+            as Pending.Other? ?: return null
+        pendingResponses.remove(match)
+        return match
     }
 
     // Gelen ID/SENT/ERR için bekleyen komutu sıradan çıkarır
@@ -767,7 +781,7 @@ class BleConnectionManager private constructor(
 
             // OK <KOMUT> ...  (SETLOC / SETRANGE / PREV kabul edildi)
             "OK" -> {
-                popPending<Pending.Other>()?.reply?.complete(line)
+                popPendingOther(parts.getOrNull(1))?.reply?.complete(line)
                 val state = _connectionState.value as? ConnectionState.Connected
                 when (parts.getOrNull(1)) {
                     "SETLOC" -> {
@@ -802,7 +816,7 @@ class BleConnectionManager private constructor(
 
             // CHAL <TUZ> <SAYI> <KURULU>: yönetici girişi / kurulum için
             "CHAL" -> {
-                popPending<Pending.Other>()?.reply?.complete(line)
+                popPendingOther("CHAL")?.reply?.complete(line)
             }
 
             // DIRRES <sayı> [<kişi> <enlem> <boylam> <saat>]... <aranan ad>
@@ -1066,6 +1080,7 @@ class BleConnectionManager private constructor(
     }
 
     private fun addLog(text: String) {
-        _logLines.update { lines -> (lines + text).takeLast(MAX_LOG_LINES) }
+        val t = java.text.SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(java.util.Date())
+        _logLines.update { lines -> (lines + "$t $text").takeLast(MAX_LOG_LINES) }
     }
 }
